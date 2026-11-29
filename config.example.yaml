@@ -8,12 +8,25 @@ garmin:
   session_dir: "./sessions"
 
 openwa:
-  # open-wa/wa-automate EASY API (e.g. the openwa/wa-automate Docker image).
-  url: "http://127.0.0.1:8080"
-  # Same value as the server's WA_API_KEY / --api-key.
-  api_key: "replace-with-a-long-random-key"
+  # OpenWA gateway (github.com/rmyndharis/OpenWA).
+  url: "http://openwa:2785"
+  # An OpenWA API key with the operator role (Dashboard → API keys).
+  api_key: "replace-with-your-openwa-api-key"
+  # The OpenWA session (WhatsApp account) to relay through: its name or UUID.
+  session: "my-session"
   # Largest WhatsApp media file (MB) forwarded to Garmin. Satellite data is expensive.
   max_media_mb: 5
+  webhook:
+    # Where the relay listens for OpenWA's webhook deliveries.
+    listen: ":8090"
+    path: "/webhooks/openwa"
+    # The URL OpenWA posts to. If its host is a private/Docker name, add it to
+    # OpenWA's SSRF_ALLOWED_HOSTS (e.g. SSRF_ALLOWED_HOSTS=relay).
+    url: "http://relay:8090/webhooks/openwa"
+    # HMAC signing secret, 16+ characters (e.g. openssl rand -hex 24).
+    secret: "replace-with-a-long-random-secret"
+    # Create/update the webhook in OpenWA at startup, filtered to the chats below.
+    register: true
 
 # One entry per Garmin sender. Messages flow both ways between the pair.
 #   garmin:   the sender as Garmin reports it (phone for app users, inReach address for devices)

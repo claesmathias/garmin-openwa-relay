@@ -1,0 +1,11 @@
+# Keep secrets and local state out of the build context.
+.git
+.claude
+config.yaml
+sessions/
+relay-data/
+openwa-data/
+docker-compose.yml
+.env
+/garmin-openwa-relay
+dist/

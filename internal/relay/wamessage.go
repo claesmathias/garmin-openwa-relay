@@ -1,162 +1,147 @@
 package relay
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 )
 
-// waID decodes a WhatsApp ID that open-wa may send either as a plain string
-// ("4712345678@c.us") or as a wid object ({"_serialized": "...", ...}).
-type waID string
-
-func (w *waID) UnmarshalJSON(b []byte) error {
-	var s string
-	if json.Unmarshal(b, &s) == nil {
-		*w = waID(s)
-		return nil
-	}
-	var obj struct {
-		Serialized string `json:"_serialized"`
-		ID         string `json:"id"`
-	}
-	if json.Unmarshal(b, &obj) == nil {
-		if obj.Serialized != "" {
-			*w = waID(obj.Serialized)
-		} else {
-			*w = waID(obj.ID)
-		}
-	}
-	return nil // unknown shapes decode to ""
-}
-
-// WAContact is the subset of open-wa's Contact we use for display names.
-type WAContact struct {
-	ID            waID   `json:"id"`
-	Pushname      string `json:"pushname"`
-	Name          string `json:"name"`
-	FormattedName string `json:"formattedName"`
-	ShortName     string `json:"shortName"`
-}
-
-// WAMessage is the subset of open-wa's Message object the relay needs.
-// Raw keeps the full object, which /api/media/decrypt requires.
+// WAMessage is the part of OpenWA's message object (the data of a
+// message.received webhook) that the relay uses. Chat IDs are normalized by
+// OpenWA to "<digits>@c.us" / "<id>@g.us".
 type WAMessage struct {
-	ID             waID            `json:"id"`
-	Type           string          `json:"type"`
-	Body           string          `json:"body"`
-	Caption        string          `json:"caption"`
-	From           waID            `json:"from"`
-	To             waID            `json:"to"`
-	ChatID         waID            `json:"chatId"`
-	Author         waID            `json:"author"`
-	FromMe         bool            `json:"fromMe"`
-	IsGroupMsg     bool            `json:"isGroupMsg"`
-	IsMedia        bool            `json:"isMedia"`
-	NotifyName     string          `json:"notifyName"`
-	Sender         *WAContact      `json:"sender"`
-	Mimetype       string          `json:"mimetype"`
-	Size           int64           `json:"size"`
-	Lat            *float64        `json:"lat"`
-	Lng            *float64        `json:"lng"`
-	Loc            string          `json:"loc"`
-	QuotedStanzaID string          `json:"quotedStanzaID"`
-	QuotedMsg      json.RawMessage `json:"quotedMsg"`
-	QuotedMsgObj   json.RawMessage `json:"quotedMsgObj"`
-	Timestamp      int64           `json:"timestamp"`
-
-	Raw json.RawMessage `json:"-"`
+	ID        string     `json:"id"`
+	From      string     `json:"from"`
+	To        string     `json:"to"`
+	ChatID    string     `json:"chatId"`
+	Body      string     `json:"body"` // text, or a media caption
+	Type      string     `json:"type"` // text, image, video, audio, voice, document, sticker, location, ...
+	Timestamp int64      `json:"timestamp"`
+	FromMe    bool       `json:"fromMe"`
+	IsGroup   bool       `json:"isGroup"`
+	Author    string     `json:"author"` // group sender
+	Contact   *WAContact `json:"contact"`
+	Media     *WAMedia   `json:"media"`
+	Location  *struct {
+		Latitude    float64 `json:"latitude"`
+		Longitude   float64 `json:"longitude"`
+		Description string  `json:"description"`
+		Address     string  `json:"address"`
+	} `json:"location"`
+	QuotedMessage *struct {
+		ID   string `json:"id"`
+		Body string `json:"body"`
+	} `json:"quotedMessage"`
 }
 
-// ParseWAMessage decodes a message object and keeps the raw JSON.
+// WAContact is the minimal sender info OpenWA includes.
+type WAContact struct {
+	Name     string `json:"name"`
+	PushName string `json:"pushName"`
+}
+
+// WAMedia is inline media. Data is base64 and absent when Omitted (the file
+// was larger than OpenWA's WEBHOOK_MEDIA_INLINE_MAX_BYTES).
+type WAMedia struct {
+	Mimetype  string `json:"mimetype"`
+	Filename  string `json:"filename"`
+	Data      string `json:"data"`
+	Omitted   bool   `json:"omitted"`
+	SizeBytes int64  `json:"sizeBytes"`
+}
+
+// ParseWAMessage decodes a message object.
 func ParseWAMessage(raw json.RawMessage) (*WAMessage, error) {
 	var m WAMessage
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, err
 	}
-	m.Raw = raw
 	return &m, nil
 }
 
 // Chat returns the chat the message belongs to.
 func (m *WAMessage) Chat() string {
 	if m.ChatID != "" {
-		return string(m.ChatID)
+		return m.ChatID
 	}
 	if m.FromMe {
-		return string(m.To)
+		return m.To
 	}
-	return string(m.From)
+	return m.From
 }
 
-// IsGroup reports whether the message was posted in a group chat.
-func (m *WAMessage) IsGroup() bool {
-	return m.IsGroupMsg || strings.HasSuffix(m.Chat(), "@g.us")
+// IsGroupChat reports whether the message was posted in a group chat.
+func (m *WAMessage) IsGroupChat() bool {
+	return m.IsGroup || strings.HasSuffix(m.Chat(), "@g.us")
 }
 
-// SenderName returns the best available display name of the author.
+// SenderName returns the best available display name of the sender.
 func (m *WAMessage) SenderName() string {
-	if m.Sender != nil {
-		for _, n := range []string{m.Sender.Pushname, m.Sender.Name, m.Sender.ShortName, m.Sender.FormattedName} {
+	if m.Contact != nil {
+		for _, n := range []string{m.Contact.Name, m.Contact.PushName} {
 			if n = strings.TrimSpace(n); n != "" {
 				return n
 			}
 		}
 	}
-	if n := strings.TrimSpace(m.NotifyName); n != "" {
-		return n
+	sender := m.Author
+	if sender == "" {
+		sender = m.From
 	}
-	author := string(m.Author)
-	if author == "" && m.Sender != nil {
-		author = string(m.Sender.ID)
-	}
-	if author == "" {
-		author = string(m.From)
-	}
-	if num, _, ok := strings.Cut(author, "@"); ok {
+	if num, host, ok := strings.Cut(sender, "@"); ok && host == "c.us" {
 		return "+" + num
 	}
-	return author
+	return sender
 }
 
-// Text returns the user-visible text: the caption for media, else the body.
-// For media messages open-wa's body can hold a base64 thumbnail, so it is
-// never used as text there.
+// Text returns the user-visible text: the body (a caption for media), or for
+// a location its name/address.
 func (m *WAMessage) Text() string {
-	switch m.Type {
-	case "chat":
-		return strings.TrimSpace(m.Body)
-	case "location":
-		return strings.TrimSpace(m.Loc)
-	default:
-		return strings.TrimSpace(m.Caption)
+	if m.Type == "location" && m.Location != nil {
+		parts := []string{}
+		for _, s := range []string{m.Location.Description, m.Location.Address} {
+			if s = strings.TrimSpace(s); s != "" {
+				parts = append(parts, s)
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, ", ")
+		}
 	}
+	return strings.TrimSpace(m.Body)
+}
+
+// InlineMedia returns the decoded inline media, or ok=false when it is not
+// inlined (absent or omitted).
+func (m *WAMessage) InlineMedia() (data []byte, ok bool) {
+	if m.Media == nil || m.Media.Omitted || m.Media.Data == "" {
+		return nil, false
+	}
+	b64 := m.Media.Data
+	if _, rest, found := strings.Cut(b64, ";base64,"); found && strings.HasPrefix(b64, "data:") {
+		b64 = rest
+	}
+	data, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return nil, false
+	}
+	return data, true
 }
 
 // QuotedStanza returns the stanza ID of the quoted message, or "".
 func (m *WAMessage) QuotedStanza() string {
-	if m.QuotedStanzaID != "" {
-		return m.QuotedStanzaID
+	if m.QuotedMessage == nil || m.QuotedMessage.ID == "" {
+		return ""
 	}
-	for _, raw := range []json.RawMessage{m.QuotedMsgObj, m.QuotedMsg} {
-		if len(raw) == 0 || string(raw) == "null" {
-			continue
-		}
-		var q struct {
-			ID waID `json:"id"`
-		}
-		if json.Unmarshal(raw, &q) == nil && q.ID != "" {
-			return stanzaID(string(q.ID))
-		}
-	}
-	return ""
+	return stanzaID(m.QuotedMessage.ID)
 }
 
-// stanzaID extracts the stanza part of a serialized message ID:
+// stanzaID returns the stanza part of a message ID. Baileys sessions already
+// use the bare stanza ("3EB0C767D1D7E8A2F1C4"); whatsapp-web.js sessions use
+// the serialized form, whose third segment is the stanza:
 //
-//	true_4712345678@c.us_3EB0C767D1D7E8A2F1C4           -> 3EB0C767D1D7E8A2F1C4
-//	false_1203630123@g.us_3EB0C7D5E4A1B2_4799@c.us     -> 3EB0C7D5E4A1B2
-//
-// The stanza is the same on both sides of a quote, so it is what we key on.
+//	true_4712345678@c.us_3EB0C767D1D7E8A2F1C4         -> 3EB0C767D1D7E8A2F1C4
+//	false_1203630123@g.us_3EB0C7D5E4A1B2_4799@c.us   -> 3EB0C7D5E4A1B2
 func stanzaID(id string) string {
 	parts := strings.Split(id, "_")
 	if len(parts) >= 3 && (parts[0] == "true" || parts[0] == "false") {

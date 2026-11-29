@@ -58,7 +58,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Print(`garmin-openwa-relay — relay Garmin Messenger (inReach) to WhatsApp via open-wa
+	fmt.Print(`garmin-openwa-relay — relay Garmin Messenger (inReach) to WhatsApp via OpenWA
 
 Usage:
   garmin-openwa-relay <command> [flags]
@@ -68,7 +68,7 @@ Commands:
   login          Authenticate with Garmin Messenger via SMS code
   logout         Remove the saved Garmin session
   run            Start the relay (default command)
-  status         Check the Garmin session and the open-wa server
+  status         Check the Garmin session and the OpenWA session/webhook
   test-whatsapp  Send a test message to every mapped WhatsApp chat
   version        Print version information
 
@@ -156,7 +156,7 @@ func cmdInit() {
 		os.Exit(1)
 	}
 	fmt.Printf("Example config written to %s\n", path)
-	fmt.Println("Edit the Garmin phone, open-wa URL/API key and mappings, then run:")
+	fmt.Println("Edit the Garmin phone, the OpenWA URL/API key/session/webhook secret and the mappings, then run:")
 	fmt.Println("  garmin-openwa-relay login")
 }
 
@@ -241,16 +241,33 @@ func cmdStatus() {
 		fmt.Println("OK")
 	}
 
-	fmt.Print("open-wa ........... ")
+	fmt.Print("OpenWA session .... ")
 	ow := relay.NewOpenWA(cfg.OpenWA, slog.Default())
 	if ready, detail, err := ow.Health(ctx); err != nil {
 		fmt.Printf("FAIL\n  %v\n", err)
 		ok = false
 	} else if !ready {
-		fmt.Printf("NOT READY\n  %s (scan the QR code / wait for the session)\n", detail)
+		fmt.Printf("NOT READY\n  %s (pair it in the OpenWA dashboard)\n", detail)
 		ok = false
 	} else {
-		fmt.Println("OK")
+		fmt.Printf("OK\n  %s\n", detail)
+	}
+
+	fmt.Print("OpenWA webhook .... ")
+	if hooks, err := ow.ListWebhooks(ctx); err != nil {
+		fmt.Printf("FAIL\n  %v\n", err)
+		ok = false
+	} else {
+		found := false
+		for _, h := range hooks {
+			if h.URL == cfg.OpenWA.Webhook.URL {
+				found = true
+				fmt.Printf("OK\n  %s active=%v events=%v\n", h.ID, h.Active, h.Events)
+			}
+		}
+		if !found {
+			fmt.Printf("NOT REGISTERED\n  no webhook for %s yet; 'run' registers it when openwa.webhook.register is true\n", cfg.OpenWA.Webhook.URL)
+		}
 	}
 
 	fmt.Println("\nMappings:")
@@ -322,7 +339,9 @@ func cmdRun() {
 	log.Info().Str("version", Version).Str("phone", cfg.Garmin.Phone).Int("mappings", len(cfg.Mappings)).
 		Msg("Starting garmin-openwa-relay")
 
-	if err := r.Run(ctx); err != nil {
+	err = r.Run(ctx)
+	r.Stop()
+	if err != nil {
 		log.Error().Err(err).Msg("Relay exited with error")
 		os.Exit(1)
 	}

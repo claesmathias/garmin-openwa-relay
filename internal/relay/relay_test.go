@@ -55,9 +55,11 @@ type sentWA struct {
 }
 
 type fakeWA struct {
-	mu   sync.Mutex
-	n    int
-	sent []sentWA
+	mu        sync.Mutex
+	n         int
+	sent      []sentWA
+	media     []byte // returned by DownloadMedia
+	downloads int
 }
 
 func (f *fakeWA) SendText(_ context.Context, to, content string) (string, error) {
@@ -65,7 +67,7 @@ func (f *fakeWA) SendText(_ context.Context, to, content string) (string, error)
 	defer f.mu.Unlock()
 	f.n++
 	f.sent = append(f.sent, sentWA{To: to, Text: content})
-	return fmt.Sprintf("true_%s_STANZA%d", to, f.n), nil
+	return fmt.Sprintf("STANZA%d", f.n), nil // Baileys sessions return the bare stanza ID
 }
 
 func (f *fakeWA) SendImage(ctx context.Context, to string, _ []byte, _, _, caption string) (string, error) {
@@ -76,8 +78,17 @@ func (f *fakeWA) SendVoiceNote(ctx context.Context, to string, _ []byte, _ strin
 	return f.SendText(ctx, to, "[voice]")
 }
 
-func (f *fakeWA) DecryptMedia(context.Context, json.RawMessage) ([]byte, string, error) {
-	return nil, "", fmt.Errorf("not in test")
+func (f *fakeWA) DownloadMedia(_ context.Context, _, _ string, maxBytes int64) ([]byte, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.downloads++
+	if f.media == nil {
+		return nil, "", fmt.Errorf("not in test")
+	}
+	if maxBytes > 0 && int64(len(f.media)) > maxBytes {
+		return nil, "", errMediaTooLarge
+	}
+	return f.media, "image/jpeg", nil
 }
 
 func testRelay(t *testing.T, cfg Config) (*Relay, *fakeGarmin, *fakeWA) {
@@ -94,6 +105,9 @@ func testRelay(t *testing.T, cfg Config) (*Relay, *fakeGarmin, *fakeWA) {
 func baseConfig() Config {
 	cfg := DefaultConfig()
 	cfg.Garmin.Phone = "+4700000000"
+	cfg.OpenWA.Session = "test"
+	cfg.OpenWA.Webhook.URL = "http://relay:8090/webhooks/openwa"
+	cfg.OpenWA.Webhook.Secret = "0123456789abcdef0123"
 	cfg.Mappings = []Mapping{
 		{Name: "Dad", Garmin: "+47 111 11 111", WhatsApp: "4790000001@c.us"},
 		{Name: "Alice", Garmin: "+4722222222", WhatsApp: "120363000000000001@g.us"},
@@ -167,7 +181,7 @@ func TestGarminOwnMessagesAreNotEchoed(t *testing.T) {
 func TestWAMappedChatRoutesToGarmin(t *testing.T) {
 	r, g, _ := testRelay(t, baseConfig())
 	r.handleWAMessage(context.Background(), waMsg(t, `{
-		"id": "false_4790000001@c.us_ABC", "type": "chat", "body": "Stay safe!",
+		"id": "ABC", "type": "text", "body": "Stay safe!",
 		"from": "4790000001@c.us", "chatId": "4790000001@c.us", "fromMe": false}`))
 	require.Len(t, g.sent, 1)
 	assert.Equal(t, []string{"+4711111111"}, g.sent[0].To)
@@ -177,9 +191,9 @@ func TestWAMappedChatRoutesToGarmin(t *testing.T) {
 func TestWAGroupMessageGetsSenderPrefix(t *testing.T) {
 	r, g, _ := testRelay(t, baseConfig())
 	r.handleWAMessage(context.Background(), waMsg(t, `{
-		"id": "false_120363000000000001@g.us_XYZ_4791111111@c.us", "type": "chat", "body": "ok",
-		"from": "120363000000000001@g.us", "chatId": {"_serialized": "120363000000000001@g.us"},
-		"isGroupMsg": true, "sender": {"id": "4791111111@c.us", "pushname": "Bob"}}`))
+		"id": "XYZ", "type": "text", "body": "ok",
+		"from": "120363000000000001@g.us", "chatId": "120363000000000001@g.us",
+		"isGroup": true, "author": "4791111111@c.us", "contact": {"pushName": "Bob"}}`))
 	require.Len(t, g.sent, 1)
 	assert.Equal(t, []string{"+4722222222"}, g.sent[0].To)
 	assert.Equal(t, "Bob: ok", g.sent[0].Body)
@@ -188,7 +202,7 @@ func TestWAGroupMessageGetsSenderPrefix(t *testing.T) {
 func TestWAUnknownChatIsIgnoredSilently(t *testing.T) {
 	r, g, w := testRelay(t, baseConfig())
 	r.handleWAMessage(context.Background(), waMsg(t, `{
-		"id": "false_4795555555@c.us_S1", "type": "chat", "body": "spam",
+		"id": "S1", "type": "text", "body": "spam",
 		"from": "4795555555@c.us", "chatId": "4795555555@c.us"}`))
 	assert.Empty(t, g.sent)
 	assert.Empty(t, w.sent, "strangers must not get replies from the bot")
@@ -197,7 +211,7 @@ func TestWAUnknownChatIsIgnoredSilently(t *testing.T) {
 func TestWAFromMeIsIgnored(t *testing.T) {
 	r, g, _ := testRelay(t, baseConfig())
 	r.handleWAMessage(context.Background(), waMsg(t, `{
-		"id": "true_4790000001@c.us_S2", "type": "chat", "body": "echo",
+		"id": "S2", "type": "text", "body": "echo",
 		"to": "4790000001@c.us", "chatId": "4790000001@c.us", "fromMe": true}`))
 	assert.Empty(t, g.sent)
 }
@@ -215,7 +229,7 @@ func TestFallbackRequiresQuotedReply(t *testing.T) {
 
 	// An unquoted message in the fallback chat gets a hint, nothing to Garmin.
 	r.handleWAMessage(context.Background(), waMsg(t, `{
-		"id": "false_4790000009@c.us_U1", "type": "chat", "body": "where?",
+		"id": "U1", "type": "text", "body": "where?",
 		"from": "4790000009@c.us", "chatId": "4790000009@c.us"}`))
 	assert.Empty(t, g.sent)
 	require.Len(t, w.sent, 2)
@@ -223,9 +237,9 @@ func TestFallbackRequiresQuotedReply(t *testing.T) {
 
 	// Quoting the forwarded message routes back to the original Garmin sender.
 	r.handleWAMessage(context.Background(), waMsg(t, `{
-		"id": "false_4790000009@c.us_U2", "type": "chat", "body": "On my way",
+		"id": "U2", "type": "text", "body": "On my way",
 		"from": "4790000009@c.us", "chatId": "4790000009@c.us",
-		"quotedMsgObj": {"id": "true_4790000009@c.us_STANZA1"}}`))
+		"quotedMessage": {"id": "STANZA1", "body": "*+4799999999*: Need a pickup"}}`))
 	require.Len(t, g.sent, 1)
 	assert.Equal(t, []string{"+4799999999"}, g.sent[0].To)
 	assert.Equal(t, "On my way", g.sent[0].Body)
@@ -239,19 +253,20 @@ func TestQuoteFromAnotherChatDoesNotRoute(t *testing.T) {
 
 	// A different (unmapped) chat quoting that stanza must not reach Garmin.
 	r.handleWAMessage(context.Background(), waMsg(t, `{
-		"id": "false_4795555555@c.us_Q", "type": "chat", "body": "hijack",
+		"id": "Q", "type": "text", "body": "hijack",
 		"from": "4795555555@c.us", "chatId": "4795555555@c.us",
-		"quotedStanzaID": "STANZA1"}`))
+		"quotedMessage": {"id": "STANZA1", "body": "secret"}}`))
 	assert.Empty(t, g.sent)
 }
 
 func TestWAUnsupportedTypeNotifiesChat(t *testing.T) {
 	r, g, w := testRelay(t, baseConfig())
 	r.handleWAMessage(context.Background(), waMsg(t, `{
-		"id": "false_4790000001@c.us_V", "type": "video", "caption": "look",
-		"body": "/9j/4AAQSkZJRgABAQ", "from": "4790000001@c.us", "chatId": "4790000001@c.us"}`))
+		"id": "V", "type": "video", "body": "look",
+		"media": {"mimetype": "video/mp4", "omitted": true, "sizeBytes": 9000000},
+		"from": "4790000001@c.us", "chatId": "4790000001@c.us"}`))
 	require.Len(t, g.sent, 1, "caption is still relayed")
-	assert.Equal(t, "look", g.sent[0].Body, "base64 thumbnail body must not be used as text")
+	assert.Equal(t, "look", g.sent[0].Body)
 	require.Len(t, w.sent, 1)
 	assert.True(t, strings.HasPrefix(w.sent[0].Text, "⚠️ video messages"))
 }
@@ -260,7 +275,7 @@ func TestWAGarminErrorNotifiesChat(t *testing.T) {
 	r, g, w := testRelay(t, baseConfig())
 	g.err = fmt.Errorf("HTTP 500")
 	r.handleWAMessage(context.Background(), waMsg(t, `{
-		"id": "false_4790000001@c.us_E", "type": "chat", "body": "hello",
+		"id": "E", "type": "text", "body": "hello",
 		"from": "4790000001@c.us", "chatId": "4790000001@c.us"}`))
 	require.Len(t, w.sent, 1)
 	assert.Contains(t, w.sent[0].Text, "Could not deliver to Garmin")
@@ -269,8 +284,9 @@ func TestWAGarminErrorNotifiesChat(t *testing.T) {
 func TestWALocation(t *testing.T) {
 	r, g, _ := testRelay(t, baseConfig())
 	r.handleWAMessage(context.Background(), waMsg(t, `{
-		"id": "false_4790000001@c.us_L", "type": "location", "lat": 59.9139, "lng": 10.7522,
-		"loc": "Oslo", "from": "4790000001@c.us", "chatId": "4790000001@c.us"}`))
+		"id": "L", "type": "location", "body": "",
+		"location": {"latitude": 59.9139, "longitude": 10.7522, "description": "Oslo"},
+		"from": "4790000001@c.us", "chatId": "4790000001@c.us"}`))
 	require.Len(t, g.sent, 1)
 	assert.Equal(t, "📍 59.91390, 10.75220 Oslo", g.sent[0].Body)
 }
@@ -289,6 +305,82 @@ func TestConfigValidation(t *testing.T) {
 	cfg = baseConfig()
 	cfg.Mappings = nil
 	assert.ErrorContains(t, cfg.Validate(), "at least one")
+
+	cfg = baseConfig()
+	cfg.OpenWA.Session = ""
+	assert.ErrorContains(t, cfg.Validate(), "openwa.session")
+
+	cfg = baseConfig()
+	cfg.OpenWA.Webhook.Secret = "short"
+	assert.ErrorContains(t, cfg.Validate(), "secret")
+}
+
+func TestWADuplicateDeliveryIsDropped(t *testing.T) {
+	r, g, _ := testRelay(t, baseConfig())
+	m := `{"id": "D1", "type": "text", "body": "once", "from": "4790000001@c.us", "chatId": "4790000001@c.us"}`
+	r.handleWAMessage(context.Background(), waMsg(t, m))
+	r.handleWAMessage(context.Background(), waMsg(t, m))
+	assert.Len(t, g.sent, 1)
+}
+
+func TestWAMediaDownloadRespectsLimit(t *testing.T) {
+	cfg := baseConfig()
+	cfg.OpenWA.MaxMediaMB = 1
+	r, g, w := testRelay(t, cfg)
+
+	// Declared size over the limit: refused without downloading.
+	r.handleWAMessage(context.Background(), waMsg(t, `{
+		"id": "BIG", "type": "image", "body": "",
+		"media": {"mimetype": "image/jpeg", "omitted": true, "sizeBytes": 5000000},
+		"from": "4790000001@c.us", "chatId": "4790000001@c.us"}`))
+	assert.Empty(t, g.sent)
+	assert.Zero(t, w.downloads)
+	require.Len(t, w.sent, 1)
+	assert.Contains(t, w.sent[0].Text, "limit is 1 MB")
+
+	// Omitted media of unknown size is downloaded, capped at the limit.
+	w.media = make([]byte, 2<<20)
+	r.handleWAMessage(context.Background(), waMsg(t, `{
+		"id": "BIG2", "type": "image", "body": "",
+		"media": {"mimetype": "image/jpeg", "omitted": true},
+		"from": "4790000001@c.us", "chatId": "4790000001@c.us"}`))
+	assert.Equal(t, 1, w.downloads)
+	assert.Empty(t, g.sent)
+	assert.Contains(t, w.sent[1].Text, "over the 1 MB limit")
+}
+
+func TestInlineMediaDecoding(t *testing.T) {
+	m := waMsg(t, `{"id": "I", "type": "image", "media": {"mimetype": "image/jpeg", "data": "AQID"}}`)
+	data, ok := m.InlineMedia()
+	require.True(t, ok)
+	assert.Equal(t, []byte{1, 2, 3}, data)
+
+	m = waMsg(t, `{"id": "I", "type": "image", "media": {"mimetype": "image/jpeg", "data": "data:image/jpeg;base64,AQID"}}`)
+	data, ok = m.InlineMedia()
+	require.True(t, ok)
+	assert.Equal(t, []byte{1, 2, 3}, data)
+
+	m = waMsg(t, `{"id": "I", "type": "image", "media": {"mimetype": "image/jpeg", "omitted": true, "sizeBytes": 3}}`)
+	_, ok = m.InlineMedia()
+	assert.False(t, ok)
+}
+
+func TestOnWebhookQueuesAndSignalsBusy(t *testing.T) {
+	r, _, _ := testRelay(t, baseConfig())
+	r.waQ = make(chan *WAMessage, 1)
+	d := WebhookDelivery{Event: "message.received", Data: json.RawMessage(`{"id": "W1", "type": "text", "body": "x", "chatId": "4790000001@c.us"}`)}
+	assert.Equal(t, WebhookAccepted, r.onWebhook(d))
+	assert.Equal(t, WebhookBusy, r.onWebhook(d), "full queue must make OpenWA retry")
+	assert.Equal(t, WebhookAccepted, r.onWebhook(WebhookDelivery{Event: "session.status"}), "other events are acknowledged")
+	m := <-r.waQ
+	assert.Equal(t, "W1", m.ID)
+}
+
+func TestInboundChatsCoverMappingsAndFallback(t *testing.T) {
+	cfg := baseConfig()
+	cfg.Fallback.WhatsApp = "4790000009@c.us"
+	r, _, _ := testRelay(t, cfg)
+	assert.Equal(t, []string{"120363000000000001@g.us", "4790000001@c.us", "4790000009@c.us"}, r.inboundChats())
 }
 
 func TestStanzaID(t *testing.T) {

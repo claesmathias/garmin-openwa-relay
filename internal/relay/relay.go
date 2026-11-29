@@ -2,10 +2,12 @@ package relay
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,10 +30,10 @@ type whatsApp interface {
 	SendText(ctx context.Context, to, content string) (string, error)
 	SendImage(ctx context.Context, to string, data []byte, mime, filename, caption string) (string, error)
 	SendVoiceNote(ctx context.Context, to string, data []byte, mime string) (string, error)
-	DecryptMedia(ctx context.Context, raw json.RawMessage) ([]byte, string, error)
+	DownloadMedia(ctx context.Context, chatID, messageID string, maxBytes int64) ([]byte, string, error)
 }
 
-// Relay bridges Garmin Messenger and WhatsApp (via open-wa) using a
+// Relay bridges Garmin Messenger and WhatsApp (via OpenWA) using a
 // per-sender mapping table.
 type Relay struct {
 	cfg     *Config
@@ -55,6 +57,7 @@ type Relay struct {
 	garminQ chan gm.MessageModel
 	waQ     chan *WAMessage
 	seen    *seenSet
+	httpSrv *http.Server
 }
 
 // New creates a Relay. Call Resume, then Run.
@@ -115,15 +118,29 @@ func (r *Relay) Run(ctx context.Context) error {
 	}
 	r.log.Info("Connected to Garmin Messenger", "phone", r.cfg.Garmin.Phone)
 
+	sessionID, err := r.ow.SessionID(ctx)
+	if err != nil {
+		return fmt.Errorf("finding OpenWA session %q: %w", r.cfg.OpenWA.Session, err)
+	}
 	if ready, detail, err := r.ow.Health(ctx); err != nil || !ready {
-		r.log.Warn("open-wa is not ready yet; will keep retrying the event stream", "detail", detail, "error", err)
+		r.log.Warn("OpenWA session is not ready yet; messages will flow once it connects", "detail", detail, "error", err)
 	} else {
-		r.log.Info("open-wa session ready", "url", r.cfg.OpenWA.URL)
+		r.log.Info("OpenWA session ready", "detail", detail)
+	}
+
+	if err := r.startWebhookServer(ctx, sessionID); err != nil {
+		return err
+	}
+	if wh := r.cfg.OpenWA.Webhook; wh.Register {
+		id, created, err := r.ow.EnsureWebhook(ctx, wh.URL, wh.Secret, r.inboundChats())
+		if err != nil {
+			return fmt.Errorf("registering the webhook in OpenWA: %w", err)
+		}
+		r.log.Info("OpenWA webhook registered", "id", id, "url", wh.URL, "created", created, "chats", len(r.inboundChats()))
 	}
 
 	go r.garminWorker(ctx)
 	go r.waWorker(ctx)
-	go r.ow.Subscribe(ctx, []string{"message.received"}, r.onWAEvent)
 
 	r.sr.OnMessage(func(msg gm.MessageModel) {
 		select {
@@ -163,9 +180,59 @@ func (r *Relay) Run(ctx context.Context) error {
 	return nil
 }
 
-// Stop shuts down the SignalR connection.
+// Stop shuts down the SignalR connection and the webhook server.
 func (r *Relay) Stop() {
 	r.sr.Stop()
+	if r.httpSrv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = r.httpSrv.Shutdown(ctx)
+	}
+}
+
+// startWebhookServer listens for OpenWA webhook deliveries.
+func (r *Relay) startWebhookServer(ctx context.Context, sessionID string) error {
+	wh := r.cfg.OpenWA.Webhook
+	mux := http.NewServeMux()
+	mux.Handle(wh.Path, &WebhookHandler{
+		Secret:    wh.Secret,
+		SessionID: func() string { return sessionID },
+		Deliver:   r.onWebhook,
+		Log:       r.log,
+	})
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+
+	ln, err := net.Listen("tcp", wh.Listen)
+	if err != nil {
+		return fmt.Errorf("webhook listener on %s: %w", wh.Listen, err)
+	}
+	r.httpSrv = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       2 * time.Minute,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+	go func() {
+		if err := r.httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			r.log.Error("Webhook server stopped", "error", err)
+		}
+	}()
+	r.log.Info("Listening for OpenWA webhooks", "addr", ln.Addr().String(), "path", wh.Path)
+	return nil
+}
+
+// inboundChats lists the chats that may send to Garmin; the webhook is
+// filtered to them so OpenWA does not deliver any other chat's messages.
+func (r *Relay) inboundChats() []string {
+	var chats []string
+	for chat := range r.byChat {
+		chats = append(chats, chat)
+	}
+	if fb := r.cfg.Fallback.WhatsApp; fb != "" && len(r.byChat[fb]) == 0 {
+		chats = append(chats, fb)
+	}
+	slices.Sort(chats)
+	return chats
 }
 
 func (r *Relay) garminWorker(ctx context.Context) {
@@ -194,23 +261,23 @@ func (r *Relay) waWorker(ctx context.Context) {
 	}
 }
 
-func (r *Relay) onWAEvent(env EventEnvelope) {
-	if env.Event != "message.received" {
-		return
+// onWebhook queues an incoming WhatsApp message. When the queue is full it
+// answers busy, so OpenWA retries the delivery later.
+func (r *Relay) onWebhook(d WebhookDelivery) WebhookResult {
+	if d.Event != "message.received" {
+		return WebhookAccepted
 	}
-	raw, ok := env.Message()
-	if !ok {
-		return
-	}
-	m, err := ParseWAMessage(raw)
+	m, err := ParseWAMessage(d.Data)
 	if err != nil {
 		r.log.Error("Could not parse WhatsApp message", "error", err)
-		return
+		return WebhookAccepted // a retry would not parse either
 	}
 	select {
 	case r.waQ <- m:
+		return WebhookAccepted
 	default:
-		r.log.Error("WhatsApp queue full, dropping message", "id", m.ID)
+		r.log.Warn("WhatsApp queue full, asking OpenWA to retry", "id", m.ID)
+		return WebhookBusy
 	}
 }
 
@@ -423,12 +490,12 @@ var errUnsupported = errors.New("unsupported message type")
 
 func (r *Relay) handleWAMessage(ctx context.Context, m *WAMessage) {
 	chat := m.Chat()
-	log := r.log.With("wa_msg", string(m.ID), "chat", chat, "type", m.Type)
+	log := r.log.With("wa_msg", m.ID, "chat", chat, "type", m.Type)
 
 	if m.FromMe {
 		return
 	}
-	if m.ID != "" && !r.seen.add("w:"+string(m.ID)) {
+	if m.ID != "" && !r.seen.add("w:"+chat+":"+m.ID) {
 		log.Debug("Duplicate WhatsApp message, skipping")
 		return
 	}
@@ -480,7 +547,7 @@ func (r *Relay) routeWA(m *WAMessage) (target, hint string) {
 func (r *Relay) sendToGarmin(ctx context.Context, to []string, m *WAMessage) error {
 	text := m.Text()
 	prefix := func(s string) string {
-		if !r.cfg.Forwarding.PrefixSenderName || !m.IsGroup() {
+		if !r.cfg.Forwarding.PrefixSenderName || !m.IsGroupChat() {
 			return s
 		}
 		if s == "" {
@@ -490,7 +557,7 @@ func (r *Relay) sendToGarmin(ctx context.Context, to []string, m *WAMessage) err
 	}
 
 	switch m.Type {
-	case "chat":
+	case "text":
 		if text == "" {
 			return nil
 		}
@@ -498,10 +565,10 @@ func (r *Relay) sendToGarmin(ctx context.Context, to []string, m *WAMessage) err
 		return err
 
 	case "location":
-		if m.Lat == nil || m.Lng == nil {
+		if m.Location == nil {
 			return errUnsupported
 		}
-		body := fmt.Sprintf("📍 %.5f, %.5f", *m.Lat, *m.Lng)
+		body := fmt.Sprintf("📍 %.5f, %.5f", m.Location.Latitude, m.Location.Longitude)
 		if text != "" {
 			body += " " + text
 		}
@@ -520,7 +587,7 @@ func (r *Relay) sendToGarmin(ctx context.Context, to []string, m *WAMessage) err
 		_, err = r.garmin.SendMediaMessage(ctx, to, prefix(text), avif, gm.MediaTypeImageAvif)
 		return err
 
-	case "ptt", "audio":
+	case "voice", "audio":
 		data, err := r.downloadWAMedia(ctx, m)
 		if err != nil {
 			return err
@@ -549,15 +616,25 @@ func (r *Relay) sendToGarmin(ctx context.Context, to []string, m *WAMessage) err
 
 func (r *Relay) downloadWAMedia(ctx context.Context, m *WAMessage) ([]byte, error) {
 	limit := int64(r.cfg.OpenWA.MaxMediaMB) << 20
-	if limit > 0 && m.Size > limit {
-		return nil, fmt.Errorf("attachment is %d MB, limit is %d MB", m.Size>>20, r.cfg.OpenWA.MaxMediaMB)
+	tooBig := func(n int64) error {
+		return fmt.Errorf("attachment is %.1f MB, limit is %d MB", float64(n)/(1<<20), r.cfg.OpenWA.MaxMediaMB)
 	}
-	data, _, err := r.wa.DecryptMedia(ctx, m.Raw)
-	if err != nil {
-		return nil, fmt.Errorf("downloading WhatsApp media: %w", err)
+	if m.Media != nil && limit > 0 && m.Media.SizeBytes > limit {
+		return nil, tooBig(m.Media.SizeBytes)
+	}
+	data, ok := m.InlineMedia()
+	if !ok {
+		var err error
+		data, _, err = r.wa.DownloadMedia(ctx, m.Chat(), m.ID, limit)
+		if errors.Is(err, errMediaTooLarge) {
+			return nil, fmt.Errorf("attachment is over the %d MB limit", r.cfg.OpenWA.MaxMediaMB)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("downloading WhatsApp media: %w", err)
+		}
 	}
 	if limit > 0 && int64(len(data)) > limit {
-		return nil, fmt.Errorf("attachment is %d MB, limit is %d MB", len(data)>>20, r.cfg.OpenWA.MaxMediaMB)
+		return nil, tooBig(int64(len(data)))
 	}
 	return data, nil
 }
