@@ -1,75 +1,105 @@
 package relay
 
 import (
-	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
-	"math/rand/v2"
-	"os"
-	"os/exec"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
-	gm "github.com/palchrb/garmin-messenger-relay/internal/hermes"
+
+	gm "garmin-openwa-relay/internal/hermes"
 )
 
-var emailRegexp = regexp.MustCompile(`[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}`)
-
-// Relay listens for incoming Garmin messages, forwards them via email,
-// and routes email replies back to Garmin Messenger.
-type Relay struct {
-	cfg      *Config
-	auth     *gm.HermesAuth
-	api      *gm.HermesAPI
-	sr       *gm.HermesSignalR
-	mailer   *Mailer
-	store    *MsgStore
-	imap     *IMAPClient
-	alerter  *Alerter
-	log      *slog.Logger
+// garminAPI is the part of gm.HermesAPI the relay uses (an interface for tests).
+type garminAPI interface {
+	SendMessage(ctx context.Context, to []string, body string, opts ...gm.SendMessageOption) (*gm.SendMessageV2Response, error)
+	SendMediaMessage(ctx context.Context, to []string, body string, fileData []byte, mediaType gm.MediaType, opts ...gm.SendMessageOption) (*gm.SendMessageV2Response, error)
+	DownloadMedia(ctx context.Context, msgUUID, mediaID, messageID, conversationID uuid.UUID, mediaType gm.MediaType) ([]byte, error)
+	GetConversationDetail(ctx context.Context, conversationID uuid.UUID, opts ...gm.GetConversationDetailOption) (*gm.ConversationDetailModel, error)
 }
 
-// New creates a new Relay. Call Run() to start it.
+// whatsApp is the part of *OpenWA the relay uses (an interface for tests).
+type whatsApp interface {
+	SendText(ctx context.Context, to, content string) (string, error)
+	SendImage(ctx context.Context, to string, data []byte, mime, filename, caption string) (string, error)
+	SendVoiceNote(ctx context.Context, to string, data []byte, mime string) (string, error)
+	DecryptMedia(ctx context.Context, raw json.RawMessage) ([]byte, string, error)
+}
+
+// Relay bridges Garmin Messenger and WhatsApp (via open-wa) using a
+// per-sender mapping table.
+type Relay struct {
+	cfg     *Config
+	auth    *gm.HermesAuth
+	hermes  *gm.HermesAPI
+	sr      *gm.HermesSignalR
+	ow      *OpenWA
+	alerter *Alerter
+	log     *slog.Logger
+
+	// Swappable for tests.
+	garmin        garminAPI
+	wa            whatsApp
+	markDelivered func(conversationID, messageID uuid.UUID)
+
+	store    *MsgStore
+	byGarmin map[string]Mapping   // normalized Garmin address -> mapping
+	byChat   map[string][]Mapping // WhatsApp chat ID -> mappings
+	ownAddr  string               // normalized garmin.phone
+
+	garminQ chan gm.MessageModel
+	waQ     chan *WAMessage
+	seen    *seenSet
+}
+
+// New creates a Relay. Call Resume, then Run.
 func New(cfg *Config, log *slog.Logger) (*Relay, error) {
 	sessDir := cfg.Garmin.SessionDir
 	if sessDir == "" {
 		sessDir = "./sessions"
 	}
-
-	auth := gm.NewHermesAuth(
-		gm.WithSessionDir(sessDir),
-		gm.WithLogger(log),
-	)
-
+	auth := gm.NewHermesAuth(gm.WithSessionDir(sessDir), gm.WithLogger(log))
 	api := gm.NewHermesAPI(auth, gm.WithAPILogger(log))
 	sr := gm.NewHermesSignalR(auth, gm.WithSignalRLogger(log))
-	mailer := NewMailer(cfg.SMTP)
+	ow := NewOpenWA(cfg.OpenWA, log)
 
-	store, err := NewMsgStore(sessDir, cfg.IMAP.ReplyWindowDays)
+	store, err := NewMsgStore(sessDir, cfg.Forwarding.ReplyWindowDays)
 	if err != nil {
-		return nil, fmt.Errorf("loading message store: %w", err)
+		return nil, err
 	}
 
-	r := &Relay{
-		cfg:     cfg,
-		auth:    auth,
-		api:     api,
-		sr:      sr,
-		mailer:  mailer,
-		store:   store,
-		alerter: NewAlerter(cfg.Alerts, mailer, log),
-		log:     log,
-	}
-
-	if cfg.IMAPEnabled() {
-		r.imap = NewIMAPClient(cfg.IMAP, log, r.alerter)
-	}
-
+	r := newRelay(cfg, log, api, ow, store)
+	r.auth, r.hermes, r.sr, r.ow = auth, api, sr, ow
+	r.markDelivered = sr.MarkAsDelivered
+	r.alerter = NewAlerter(cfg.Alerts, ow, log)
 	return r, nil
+}
+
+func newRelay(cfg *Config, log *slog.Logger, garmin garminAPI, wa whatsApp, store *MsgStore) *Relay {
+	r := &Relay{
+		cfg:           cfg,
+		log:           log,
+		garmin:        garmin,
+		wa:            wa,
+		markDelivered: func(uuid.UUID, uuid.UUID) {},
+		store:         store,
+		byGarmin:      map[string]Mapping{},
+		byChat:        map[string][]Mapping{},
+		ownAddr:       normalizeGarminAddr(cfg.Garmin.Phone),
+		garminQ:       make(chan gm.MessageModel, 100),
+		waQ:           make(chan *WAMessage, 100),
+		seen:          newSeenSet(24 * time.Hour),
+	}
+	for _, m := range cfg.Mappings {
+		r.byGarmin[m.Garmin] = m
+		r.byChat[m.WhatsApp] = append(r.byChat[m.WhatsApp], m)
+	}
+	return r
 }
 
 // Resume loads the saved Garmin session from disk.
@@ -77,29 +107,34 @@ func (r *Relay) Resume(ctx context.Context) error {
 	return r.auth.Resume(ctx)
 }
 
-// Run starts the SignalR listener (and IMAP poller if configured) and
-// blocks until ctx is cancelled.
+// Run connects both sides and blocks until ctx is cancelled.
 func (r *Relay) Run(ctx context.Context) error {
-	// Validate session with a lightweight API call.
-	if _, err := r.api.GetConversations(ctx, gm.WithLimit(1)); err != nil {
-		r.alerter.Send(AlertSessionExpired,
-			"Garmin session expired",
-			fmt.Sprintf("The relay could not connect to Garmin Messenger.\n"+
-				"Error: %v\n\nRun 'garmin-messenger-relay login' to re-authenticate.", err))
-		return fmt.Errorf("connecting to Garmin Messenger: %w\n\nRun 'garmin-messenger-relay login' to authenticate", err)
+	if _, err := r.hermes.GetConversations(ctx, gm.WithLimit(1)); err != nil {
+		r.alerter.Send(AlertSessionExpired, fmt.Sprintf("Garmin session invalid (%v). Run 'garmin-openwa-relay login'.", err))
+		return fmt.Errorf("connecting to Garmin Messenger: %w\n\nRun 'garmin-openwa-relay login' to authenticate", err)
 	}
-
 	r.log.Info("Connected to Garmin Messenger", "phone", r.cfg.Garmin.Phone)
 
+	if ready, detail, err := r.ow.Health(ctx); err != nil || !ready {
+		r.log.Warn("open-wa is not ready yet; will keep retrying the event stream", "detail", detail, "error", err)
+	} else {
+		r.log.Info("open-wa session ready", "url", r.cfg.OpenWA.URL)
+	}
+
+	go r.garminWorker(ctx)
+	go r.waWorker(ctx)
+	go r.ow.Subscribe(ctx, []string{"message.received"}, r.onWAEvent)
+
 	r.sr.OnMessage(func(msg gm.MessageModel) {
-		r.handleMessage(msg)
+		select {
+		case r.garminQ <- msg:
+		default:
+			r.log.Error("Garmin queue full, dropping message", "msg_id", msg.MessageID)
+		}
 	})
 
-	// Alert only if SignalR stays disconnected for 5 minutes — brief
-	// reconnects are normal and should not trigger email alerts.
-	var disconnectTimer *time.Timer
 	var disconnectMu sync.Mutex
-
+	var disconnectTimer *time.Timer
 	r.sr.OnOpen(func() {
 		r.log.Info("SignalR connected")
 		disconnectMu.Lock()
@@ -109,34 +144,19 @@ func (r *Relay) Run(ctx context.Context) error {
 		}
 		disconnectMu.Unlock()
 	})
-
 	r.sr.OnClose(func() {
 		r.log.Warn("SignalR disconnected — will reconnect automatically")
 		disconnectMu.Lock()
 		if disconnectTimer == nil {
 			disconnectTimer = time.AfterFunc(5*time.Minute, func() {
-				r.alerter.Send(AlertSignalRDisconnect,
-					"Garmin SignalR disconnected for 5+ minutes",
-					"The relay has been unable to reconnect to Garmin Messenger for over 5 minutes.\n\n"+
-						"Check the logs or run 'garmin-messenger-relay status'.")
+				r.alerter.Send(AlertSignalRDisconnect, "Garmin SignalR has been disconnected for 5+ minutes.")
 			})
 		}
 		disconnectMu.Unlock()
 	})
+	r.sr.OnError(func(err error) { r.log.Error("SignalR error", "error", err) })
 
-	r.sr.OnError(func(err error) {
-		r.log.Error("SignalR error", "error", err)
-	})
-
-	r.log.Info("Listening for Garmin messages", "default_recipients", r.cfg.Forwarding.DefaultRecipients)
-
-	// Start IMAP listener for inbound replies in a separate goroutine.
-	if r.imap != nil {
-		go r.imap.Start(ctx)
-		go r.processReplies(ctx)
-		r.log.Info("IMAP reply listener started", "host", r.cfg.IMAP.Host)
-	}
-
+	r.log.Info("Relaying", "mappings", len(r.cfg.Mappings), "fallback", r.cfg.Fallback.WhatsApp != "")
 	if err := r.sr.Start(ctx); err != nil && ctx.Err() == nil {
 		return fmt.Errorf("SignalR: %w", err)
 	}
@@ -146,444 +166,459 @@ func (r *Relay) Run(ctx context.Context) error {
 // Stop shuts down the SignalR connection.
 func (r *Relay) Stop() {
 	r.sr.Stop()
-	r.api.Close()
 }
 
-// processReplies drains the IMAP reply channel and handles each reply.
-func (r *Relay) processReplies(ctx context.Context) {
+func (r *Relay) garminWorker(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case reply := <-r.imap.Replies:
-			r.handleReply(ctx, reply)
+		case msg := <-r.garminQ:
+			c, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			r.handleGarminMessage(c, msg)
+			cancel()
 		}
 	}
 }
 
-// handleReply sends an email reply back to the originating Garmin conversation.
-func (r *Relay) handleReply(ctx context.Context, reply InboundReply) {
-	sent, ok := r.store.Lookup(reply.InReplyTo)
+func (r *Relay) waWorker(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case m := <-r.waQ:
+			c, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			r.handleWAMessage(c, m)
+			cancel()
+		}
+	}
+}
+
+func (r *Relay) onWAEvent(env EventEnvelope) {
+	if env.Event != "message.received" {
+		return
+	}
+	raw, ok := env.Message()
 	if !ok {
-		r.log.Info("Reply to unknown/expired message, ignoring", "in_reply_to", reply.InReplyTo, "from", reply.From)
 		return
 	}
-
-	// Verify the reply came from the expected recipient.
-	if !strings.EqualFold(reply.From, sent.RecipientEmail) {
-		r.log.Warn("reply sender mismatch — ignoring",
-			"from", reply.From,
-			"expected", sent.RecipientEmail)
+	m, err := ParseWAMessage(raw)
+	if err != nil {
+		r.log.Error("Could not parse WhatsApp message", "error", err)
 		return
 	}
-
-	r.log.Info("Received email reply, forwarding to Garmin",
-		"from", reply.From,
-		"conversation_id", sent.ConversationID,
-		"attachments", len(reply.Attachments),
-	)
-
-	to := []string{sent.SenderPhone}
-	caption := strings.TrimSpace(reply.TextBody)
-
-	// Prefix with sender name so the inReach user knows who replied.
-	// All replies appear to come from the relay's phone number, so
-	// without this the inReach user cannot tell senders apart.
-	if caption != "" {
-		sender := reply.FromName
-		if sender == "" {
-			sender = reply.From
-		}
-		caption = sender + ": " + caption
-	}
-
-	if len(reply.Attachments) > 0 {
-		captionSent := false
-		for _, att := range reply.Attachments {
-			c := ""
-			if !captionSent {
-				c = caption
-			}
-			if err := r.forwardAttachmentToGarmin(ctx, to, att, c); err != nil {
-				r.log.Error("failed to forward attachment to Garmin",
-					"filename", att.Filename, "err", err)
-			} else if c != "" {
-				captionSent = true
-			}
-		}
-		// If all attachments failed, send the text as a standalone message.
-		if !captionSent && caption != "" {
-			if _, err := r.api.SendMessage(ctx, to, caption); err != nil {
-				r.log.Error("failed to send reply text to Garmin", "err", err)
-			}
-		}
-	} else if caption != "" {
-		// Text-only reply (no attachments).
-		if _, err := r.api.SendMessage(ctx, to, caption); err != nil {
-			r.log.Error("failed to send reply text to Garmin", "err", err)
-		}
-	}
-}
-
-// forwardAttachmentToGarmin transcodes an inbound email attachment to a
-// Garmin-compatible format and sends it via the Hermes API.
-// The caption is included as the message body (visible on Garmin devices).
-func (r *Relay) forwardAttachmentToGarmin(ctx context.Context, to []string, att InboundAttachment, caption string) error {
-	ct := strings.ToLower(att.ContentType)
-	switch {
-	case strings.HasPrefix(ct, "image/"):
-		avif, err := transcodeImageToAVIF(ctx, att.Data)
-		if err != nil {
-			return fmt.Errorf("transcoding image to AVIF: %w", err)
-		}
-		_, err = r.api.SendMediaMessage(ctx, to, caption, avif, gm.MediaTypeImageAvif)
-		return err
-
-	case strings.HasPrefix(ct, "audio/"):
-		ogg, err := transcodeAudioToOGG(ctx, att.Data)
-		if err != nil {
-			return fmt.Errorf("transcoding audio to OGG: %w", err)
-		}
-		durationMs, _ := getAudioDurationMs(ctx, ogg)
-		var opts []gm.SendMessageOption
-		if durationMs > 0 {
-			ms := int(durationMs)
-			opts = append(opts, gm.WithMediaMetadata(gm.MediaMetadata{DurationMs: &ms}))
-		}
-		_, err = r.api.SendMediaMessage(ctx, to, caption, ogg, gm.MediaTypeAudioOgg, opts...)
-		return err
-
+	select {
+	case r.waQ <- m:
 	default:
-		return fmt.Errorf("unsupported attachment type %q", att.ContentType)
+		r.log.Error("WhatsApp queue full, dropping message", "id", m.ID)
 	}
 }
 
-// handleMessage processes an incoming Garmin message and forwards it by email.
-func (r *Relay) handleMessage(msg gm.MessageModel) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
+// ---------------------------------------------------------------------------
+// Garmin -> WhatsApp
+// ---------------------------------------------------------------------------
 
-	r.log.Info("Received Garmin message",
-		"msg_id", msg.MessageID,
-		"conversation_id", msg.ConversationID,
-		"from", derefStr(msg.From),
-	)
+func (r *Relay) handleGarminMessage(ctx context.Context, msg gm.MessageModel) {
+	from := derefStr(msg.From)
+	log := r.log.With("garmin_msg", msg.MessageID, "from", from)
 
-	// Skip reaction messages — not meaningful as email.
+	if !r.seen.add("g:" + msg.MessageID.String()) {
+		log.Debug("Duplicate Garmin message, skipping")
+		return
+	}
 	if msg.MessageType.IsReaction() {
-		r.log.Debug("Skipping reaction message")
+		log.Debug("Skipping Garmin reaction")
+		return
+	}
+	if normalizeGarminAddr(from) == r.ownAddr {
+		log.Debug("Skipping message sent by the relay's own Garmin account")
 		return
 	}
 
-	body := r.buildEmailBody(msg)
-	caption := derefStr(msg.MessageBody)
-
-	// Determine recipients.
-	recipients := r.resolveRecipients(caption)
-	if len(recipients) == 0 {
-		r.log.Warn("No recipients configured — dropping message")
+	chat, label := r.chatForGarmin(from)
+	if chat == "" {
+		log.Warn("No mapping or fallback for Garmin sender — dropping")
 		return
 	}
+	log = log.With("chat", chat)
 
-	// Generate a unique Message-ID so replies can be matched back.
-	msgID := fmt.Sprintf("<gmr-%s-%s-%08x@garmin-messenger-relay.local>",
-		msg.ConversationID, msg.MessageID, rand.Uint32())
-
-	emailMsg := Message{
-		To:        recipients,
-		Subject:   r.buildSubject(msg),
-		Body:      body,
-		MessageID: msgID,
-	}
-
-	// Attach media if present.
-	if msg.MediaID != nil && r.cfg.Forwarding.ForwardMedia {
-		att, err := r.downloadMedia(ctx, msg)
-		if err != nil {
-			r.log.Error("Failed to download media", "error", err)
-			emailMsg.Body += "\n\n[Media attachment could not be downloaded: " + err.Error() + "]"
+	text := r.formatGarminText(msg)
+	if label != "" {
+		if text == "" {
+			text = "*" + label + "*"
 		} else {
-			emailMsg.Attachments = append(emailMsg.Attachments, *att)
+			text = "*" + label + "*: " + text
 		}
 	}
 
-	if err := r.mailer.Send(emailMsg); err != nil {
-		r.log.Error("Failed to send email", "error", err, "recipients", recipients)
+	var sentIDs []string
+	textSent := false
+
+	if msg.MediaID != nil && msg.MediaType != nil {
+		if r.cfg.Forwarding.ForwardMedia {
+			ids, captioned, err := r.forwardGarminMedia(ctx, chat, msg, text)
+			sentIDs = append(sentIDs, ids...)
+			textSent = captioned
+			if err != nil {
+				log.Error("Forwarding Garmin media failed", "error", err)
+				text = appendLine(text, "_[attachment could not be forwarded]_")
+			}
+		} else {
+			text = appendLine(text, "_[attachment not forwarded]_")
+		}
+	}
+
+	if !textSent && strings.TrimSpace(text) != "" {
+		id, err := r.wa.SendText(ctx, chat, text)
+		if err != nil {
+			log.Error("Sending to WhatsApp failed", "error", err)
+		} else {
+			sentIDs = append(sentIDs, id)
+		}
+	}
+
+	if len(sentIDs) == 0 {
+		log.Warn("Nothing was delivered to WhatsApp")
 		return
 	}
-
-	r.log.Info("Email forwarded", "recipients", recipients, "subject", emailMsg.Subject)
-
-	// Store mapping so inbound replies can be routed back.
-	if r.cfg.IMAPEnabled() {
-		for _, recipient := range recipients {
-			_ = r.store.Add(SentMessage{
-				MessageID:      msgID,
-				ConversationID: msg.ConversationID,
-				SenderPhone:    derefStr(msg.From),
-				RecipientEmail: recipient,
-				SentAt:         time.Now(),
-			})
+	for _, id := range sentIDs {
+		if err := r.store.Add(Forwarded{
+			Stanza:         stanzaID(id),
+			ChatID:         chat,
+			GarminFrom:     from,
+			ConversationID: msg.ConversationID,
+			SentAt:         time.Now(),
+		}); err != nil {
+			log.Warn("Could not record forwarded message", "error", err)
 		}
 	}
-
-	// Mark message as delivered.
-	r.sr.MarkAsDelivered(msg.ConversationID, msg.MessageID)
+	r.markDelivered(msg.ConversationID, msg.MessageID)
+	log.Info("Forwarded Garmin message to WhatsApp", "parts", len(sentIDs))
 }
 
-// buildSubject constructs the email subject line.
-// Format: [InReach] +47... • 2025-03-28 14:32:15 • image.avif
-func (r *Relay) buildSubject(msg gm.MessageModel) string {
-	from := derefStr(msg.From)
-	if from == "" {
-		from = "(unknown)"
-	}
-
-	ts := time.Now()
-	if msg.SentAt != nil {
-		ts = *msg.SentAt
-	}
-
-	subject := fmt.Sprintf("[InReach] %s \u2022 %s", from, ts.Format("2006-01-02 15:04:05"))
-
-	if msg.MediaType != nil {
-		switch *msg.MediaType {
-		case gm.MediaTypeImageAvif:
-			subject += " \u2022 image.avif"
-		case gm.MediaTypeAudioOgg:
-			subject += " \u2022 audio.ogg"
+// chatForGarmin returns the WhatsApp chat for a Garmin sender and, when the
+// chat may hold more than this sender's traffic (fallback or group), the
+// label to prefix messages with.
+func (r *Relay) chatForGarmin(from string) (chat, label string) {
+	if m, ok := r.byGarmin[normalizeGarminAddr(from)]; ok {
+		if strings.HasSuffix(m.WhatsApp, "@g.us") || len(r.byChat[m.WhatsApp]) > 1 {
+			return m.WhatsApp, firstNonEmpty(m.Name, from)
 		}
+		return m.WhatsApp, ""
 	}
-
-	return subject
+	if r.cfg.Fallback.WhatsApp != "" {
+		return r.cfg.Fallback.WhatsApp, firstNonEmpty(from, "unknown Garmin sender")
+	}
+	return "", ""
 }
 
-// buildEmailBody constructs the plain-text email body from a message.
-func (r *Relay) buildEmailBody(msg gm.MessageModel) string {
-	var sb strings.Builder
-
-	from := derefStr(msg.From)
-	if from == "" {
-		from = "(unknown)"
-	}
-
-	ts := time.Now()
-	if msg.SentAt != nil {
-		ts = *msg.SentAt
-	}
-
-	fmt.Fprintf(&sb, "From: %s\n", from)
-
-	// Caption / text body
-	caption := derefStr(msg.MessageBody)
-	if caption != "" && r.cfg.Forwarding.ForwardText {
-		fmt.Fprintf(&sb, "Caption: %s\n", caption)
-	} else {
-		sb.WriteString("Caption: (empty)\n")
-	}
-
-	// Location
-	if msg.UserLocation != nil && r.cfg.Forwarding.ForwardLocation {
-		loc := msg.UserLocation
-		lat := derefFloat64(loc.LatitudeDegrees)
-		lon := derefFloat64(loc.LongitudeDegrees)
-
-		if lat != 0 || lon != 0 {
-			fmt.Fprintf(&sb, "Location: %.6f, %.6f\n", lat, lon)
-			fmt.Fprintf(&sb, "Map: https://www.openstreetmap.org/?mlat=%.6f&mlon=%.6f#map=14/%.6f/%.6f&layers=P\n",
-				lat, lon, lat, lon)
+// formatGarminText renders the text, location and links of a Garmin message.
+func (r *Relay) formatGarminText(msg gm.MessageModel) string {
+	var lines []string
+	if r.cfg.Forwarding.ForwardText {
+		if b := strings.TrimSpace(derefStr(msg.MessageBody)); b != "" {
+			lines = append(lines, b)
 		}
-
-		if alt := derefFloat64(loc.ElevationMeters); alt != 0 {
-			fmt.Fprintf(&sb, "Altitude: %.1f m\n", alt)
+		if t := strings.TrimSpace(derefStr(msg.Transcription)); t != "" {
+			lines = append(lines, "🎙️ "+t)
 		}
 	}
-
-	fmt.Fprintf(&sb, "Sent: %s\n", ts.Format("2006-01-02 15:04:05"))
-	fmt.Fprintf(&sb, "Message ID: %s\n", msg.MessageID)
-
-	// Attachment info
-	if msg.MediaType != nil {
-		switch *msg.MediaType {
-		case gm.MediaTypeImageAvif:
-			sb.WriteString("Attachment: image.avif\n")
-		case gm.MediaTypeAudioOgg:
-			sb.WriteString("Attachment: audio.ogg\n")
+	if r.cfg.Forwarding.ForwardLocation {
+		if l := formatLocation("📍", msg.UserLocation); l != "" {
+			lines = append(lines, l)
+		}
+		if l := formatLocation("📌 Waypoint", msg.ReferencePoint); l != "" {
+			lines = append(lines, l)
+		}
+		if u := derefStr(msg.MapShareUrl); u != "" {
+			line := "🗺️ MapShare: " + u
+			if p := derefStr(msg.MapSharePassword); p != "" {
+				line += " (password: " + p + ")"
+			}
+			lines = append(lines, line)
+		}
+		if u := derefStr(msg.LiveTrackUrl); u != "" {
+			lines = append(lines, "🛰️ LiveTrack: "+u)
 		}
 	}
-
-	return sb.String()
+	return strings.Join(lines, "\n")
 }
 
-// resolveRecipients returns the list of email recipients for a message.
-// If caption_routing is enabled, email addresses are parsed from the caption.
-func (r *Relay) resolveRecipients(caption string) []string {
-	captionEmails := r.cfg.Forwarding.CaptionRouting && caption != ""
-	var parsed []string
-	if captionEmails {
-		parsed = emailRegexp.FindAllString(caption, -1)
+func formatLocation(prefix string, loc *gm.UserLocation) string {
+	if loc == nil || loc.LatitudeDegrees == nil || loc.LongitudeDegrees == nil {
+		return ""
 	}
-
-	if len(parsed) > 0 && r.cfg.Forwarding.CaptionRoutingReplacesDefault {
-		return unique(parsed)
+	lat, lon := *loc.LatitudeDegrees, *loc.LongitudeDegrees
+	if lat == 0 && lon == 0 {
+		return ""
 	}
-
-	all := append([]string{}, r.cfg.Forwarding.DefaultRecipients...)
-	all = append(all, parsed...)
-	return unique(all)
+	s := fmt.Sprintf("%s %.5f, %.5f", prefix, lat, lon)
+	if loc.ElevationMeters != nil && *loc.ElevationMeters != 0 {
+		s += fmt.Sprintf(" · %.0f m", *loc.ElevationMeters)
+	}
+	return s + fmt.Sprintf("\nhttps://www.google.com/maps?q=%.6f,%.6f", lat, lon)
 }
 
-// downloadMedia fetches the media attachment from Garmin and returns an Attachment
-// in its original format (AVIF for images, OGG for audio).
-func (r *Relay) downloadMedia(ctx context.Context, msg gm.MessageModel) (*Attachment, error) {
-	if msg.MediaID == nil || msg.MediaType == nil {
-		return nil, fmt.Errorf("message has no media")
-	}
-
-	// Resolve message UUID required by the download API.
-	msgUUID, err := r.resolveMediaUUID(ctx, msg)
+// forwardGarminMedia downloads a Garmin attachment and posts it to chat.
+// It reports whether text went out as the image caption.
+func (r *Relay) forwardGarminMedia(ctx context.Context, chat string, msg gm.MessageModel, caption string) (ids []string, captioned bool, err error) {
+	msgUUID := r.resolveMediaUUID(ctx, msg)
+	data, err := r.garmin.DownloadMedia(ctx, msgUUID, *msg.MediaID, msg.MessageID, msg.ConversationID, *msg.MediaType)
 	if err != nil {
-		return nil, err
-	}
-
-	data, err := r.api.DownloadMedia(ctx, msgUUID, *msg.MediaID, msg.MessageID, msg.ConversationID, *msg.MediaType)
-	if err != nil {
-		return nil, fmt.Errorf("downloading media: %w", err)
+		return nil, false, fmt.Errorf("downloading media: %w", err)
 	}
 
 	switch *msg.MediaType {
 	case gm.MediaTypeImageAvif:
-		return &Attachment{
-			Filename:    "image.avif",
-			ContentType: "image/avif",
-			Data:        data,
-		}, nil
+		jpg, err := transcodeImageToJPEG(ctx, data)
+		if err != nil {
+			return nil, false, fmt.Errorf("converting AVIF to JPEG: %w", err)
+		}
+		id, err := r.wa.SendImage(ctx, chat, jpg, "image/jpeg", "inreach.jpg", caption)
+		if err != nil && caption != "" {
+			// The caption option is the least certain part of the API; retry bare.
+			r.log.Warn("sendImage with caption failed, retrying without", "error", err)
+			id, err = r.wa.SendImage(ctx, chat, jpg, "image/jpeg", "inreach.jpg", "")
+			if err == nil {
+				return []string{id}, false, nil
+			}
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		return []string{id}, caption != "", nil
 
 	case gm.MediaTypeAudioOgg:
-		return &Attachment{
-			Filename:    "audio.ogg",
-			ContentType: "audio/ogg",
-			Data:        data,
-		}, nil
+		id, err := r.wa.SendVoiceNote(ctx, chat, data, "audio/ogg")
+		if err != nil {
+			return nil, false, err
+		}
+		return []string{id}, false, nil
 
 	default:
-		return nil, fmt.Errorf("unsupported media type: %s", *msg.MediaType)
+		return nil, false, fmt.Errorf("unsupported Garmin media type %q", *msg.MediaType)
 	}
 }
 
-// resolveMediaUUID finds the UUID required by the Garmin media download API.
-func (r *Relay) resolveMediaUUID(ctx context.Context, msg gm.MessageModel) (uuid.UUID, error) {
+// resolveMediaUUID finds the message UUID that the Garmin media download API needs.
+func (r *Relay) resolveMediaUUID(ctx context.Context, msg gm.MessageModel) uuid.UUID {
 	if msg.UUID != nil {
-		return *msg.UUID, nil
+		return *msg.UUID
 	}
-	detail, err := r.api.GetConversationDetail(ctx, msg.ConversationID, gm.WithDetailLimit(100))
-	if err != nil {
-		return uuid.Nil, fmt.Errorf("lookup failed: %w", err)
-	}
-	for _, m := range detail.Messages {
-		if m.MessageID == msg.MessageID && m.UUID != nil {
-			return *m.UUID, nil
+	if detail, err := r.garmin.GetConversationDetail(ctx, msg.ConversationID, gm.WithDetailLimit(100)); err == nil {
+		for _, m := range detail.Messages {
+			if m.MessageID == msg.MessageID && m.UUID != nil {
+				return *m.UUID
+			}
 		}
 	}
-	// Fall back to MessageID as UUID (best-effort).
-	return msg.MessageID, nil
+	return msg.MessageID // best effort
 }
 
-// transcodeImageToAVIF converts image data (JPEG, PNG, etc.) to AVIF using ffmpeg.
-// The AVIF muxer requires seekable output, so we write to a temp file.
-func transcodeImageToAVIF(ctx context.Context, data []byte) ([]byte, error) {
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
-		return nil, fmt.Errorf("ffmpeg not found")
-	}
-	tmp, err := os.CreateTemp("", "garmin-avif-*.avif")
-	if err != nil {
-		return nil, fmt.Errorf("creating temp file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	tmp.Close()
-	defer os.Remove(tmpPath)
+// ---------------------------------------------------------------------------
+// WhatsApp -> Garmin
+// ---------------------------------------------------------------------------
 
-	cmd := exec.CommandContext(ctx, "ffmpeg",
-		"-hide_banner", "-loglevel", "error",
-		"-i", "pipe:0",
-		"-vf", "scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease:flags=lanczos",
-		"-c:v", "libaom-av1",
-		"-crf", "30", "-b:v", "0",
-		"-cpu-used", "6",
-		"-pix_fmt", "yuv444p",
-		"-y", tmpPath,
-	)
-	cmd.Stdin = bytes.NewReader(data)
-	var errBuf bytes.Buffer
-	cmd.Stderr = &errBuf
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("ffmpeg avif: %w: %s", err, errBuf.String())
+var errUnsupported = errors.New("unsupported message type")
+
+func (r *Relay) handleWAMessage(ctx context.Context, m *WAMessage) {
+	chat := m.Chat()
+	log := r.log.With("wa_msg", string(m.ID), "chat", chat, "type", m.Type)
+
+	if m.FromMe {
+		return
 	}
-	return os.ReadFile(tmpPath)
+	if m.ID != "" && !r.seen.add("w:"+string(m.ID)) {
+		log.Debug("Duplicate WhatsApp message, skipping")
+		return
+	}
+
+	target, hint := r.routeWA(m)
+	if target == "" {
+		if hint != "" {
+			r.notify(ctx, chat, hint)
+		} else {
+			log.Debug("Message from an unmapped chat, ignoring")
+		}
+		return
+	}
+	log = log.With("garmin_to", target)
+
+	err := r.sendToGarmin(ctx, []string{target}, m)
+	switch {
+	case errors.Is(err, errUnsupported):
+		r.notify(ctx, chat, fmt.Sprintf("%s messages can't be sent to Garmin; only text, photos, voice notes and locations are relayed.", m.Type))
+	case err != nil:
+		log.Error("Sending to Garmin failed", "error", err)
+		r.notify(ctx, chat, "Could not deliver to Garmin: "+err.Error())
+	default:
+		log.Info("Forwarded WhatsApp message to Garmin")
+	}
 }
 
-// transcodeAudioToOGG converts audio data (MP3, M4A, WAV, etc.) to OGG Opus.
-// Uses mono 16kbps at 48kHz with a 30-second limit for satellite bandwidth.
-func transcodeAudioToOGG(ctx context.Context, data []byte) ([]byte, error) {
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
-		return nil, fmt.Errorf("ffmpeg not found")
-	}
-	cmd := exec.CommandContext(ctx, "ffmpeg",
-		"-hide_banner", "-loglevel", "error",
-		"-i", "pipe:0",
-		"-t", "30",
-		"-ar", "48000",
-		"-ac", "1",
-		"-c:a", "libopus",
-		"-b:a", "16k",
-		"-f", "ogg", "pipe:1",
-	)
-	cmd.Stdin = bytes.NewReader(data)
-	var out, errBuf bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errBuf
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("ffmpeg ogg: %w: %s", err, errBuf.String())
-	}
-	return out.Bytes(), nil
-}
-
-// getAudioDurationMs returns the duration of an OGG clip in milliseconds.
-// Returns 0 if ffprobe is unavailable or the duration cannot be determined.
-func getAudioDurationMs(ctx context.Context, data []byte) (int, error) {
-	if _, err := exec.LookPath("ffprobe"); err != nil {
-		return 0, nil
-	}
-	cmd := exec.CommandContext(ctx, "ffprobe",
-		"-v", "error",
-		"-show_entries", "format=duration",
-		"-of", "default=noprint_wrappers=1:nokey=1",
-		"-f", "ogg", "pipe:0",
-	)
-	cmd.Stdin = bytes.NewReader(data)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
-		return 0, nil
-	}
-	var secs float64
-	if _, err := fmt.Sscanf(strings.TrimSpace(out.String()), "%f", &secs); err != nil {
-		return 0, nil
-	}
-	return int(secs * 1000), nil
-}
-
-// unique returns a deduplicated copy of the slice.
-func unique(in []string) []string {
-	seen := make(map[string]struct{}, len(in))
-	out := make([]string, 0, len(in))
-	for _, s := range in {
-		if _, ok := seen[s]; !ok {
-			seen[s] = struct{}{}
-			out = append(out, s)
+// routeWA picks the Garmin recipient for a WhatsApp message. A quoted reply to
+// a forwarded message wins; otherwise the chat's single mapping is used. When
+// the chat is ambiguous (fallback, or shared by several mappings) hint tells
+// the user to quote. Chats the relay doesn't know return no target and no hint.
+func (r *Relay) routeWA(m *WAMessage) (target, hint string) {
+	chat := m.Chat()
+	if stanza := m.QuotedStanza(); stanza != "" {
+		if f, ok := r.store.Lookup(stanza); ok && f.ChatID == chat {
+			return f.GarminFrom, ""
 		}
 	}
-	return out
+	mappings := r.byChat[chat]
+	if len(mappings) == 1 {
+		return mappings[0].Garmin, ""
+	}
+	if len(mappings) > 1 || (chat != "" && chat == r.cfg.Fallback.WhatsApp) {
+		return "", "Reply to (quote) a forwarded Garmin message so I know who to send this to."
+	}
+	return "", ""
+}
+
+func (r *Relay) sendToGarmin(ctx context.Context, to []string, m *WAMessage) error {
+	text := m.Text()
+	prefix := func(s string) string {
+		if !r.cfg.Forwarding.PrefixSenderName || !m.IsGroup() {
+			return s
+		}
+		if s == "" {
+			return m.SenderName()
+		}
+		return m.SenderName() + ": " + s
+	}
+
+	switch m.Type {
+	case "chat":
+		if text == "" {
+			return nil
+		}
+		_, err := r.garmin.SendMessage(ctx, to, prefix(text))
+		return err
+
+	case "location":
+		if m.Lat == nil || m.Lng == nil {
+			return errUnsupported
+		}
+		body := fmt.Sprintf("📍 %.5f, %.5f", *m.Lat, *m.Lng)
+		if text != "" {
+			body += " " + text
+		}
+		_, err := r.garmin.SendMessage(ctx, to, prefix(body))
+		return err
+
+	case "image":
+		data, err := r.downloadWAMedia(ctx, m)
+		if err != nil {
+			return err
+		}
+		avif, err := transcodeImageToAVIF(ctx, data)
+		if err != nil {
+			return fmt.Errorf("converting image: %w", err)
+		}
+		_, err = r.garmin.SendMediaMessage(ctx, to, prefix(text), avif, gm.MediaTypeImageAvif)
+		return err
+
+	case "ptt", "audio":
+		data, err := r.downloadWAMedia(ctx, m)
+		if err != nil {
+			return err
+		}
+		ogg, err := transcodeAudioToOGG(ctx, data)
+		if err != nil {
+			return fmt.Errorf("converting audio: %w", err)
+		}
+		var opts []gm.SendMessageOption
+		if ms := getAudioDurationMs(ctx, ogg); ms > 0 {
+			opts = append(opts, gm.WithMediaMetadata(gm.MediaMetadata{DurationMs: &ms}))
+		}
+		_, err = r.garmin.SendMediaMessage(ctx, to, prefix(text), ogg, gm.MediaTypeAudioOgg, opts...)
+		return err
+
+	default:
+		// Video, documents, stickers, ... : relay the caption if there is one.
+		if text != "" {
+			if _, err := r.garmin.SendMessage(ctx, to, prefix(text)); err != nil {
+				return err
+			}
+		}
+		return errUnsupported
+	}
+}
+
+func (r *Relay) downloadWAMedia(ctx context.Context, m *WAMessage) ([]byte, error) {
+	limit := int64(r.cfg.OpenWA.MaxMediaMB) << 20
+	if limit > 0 && m.Size > limit {
+		return nil, fmt.Errorf("attachment is %d MB, limit is %d MB", m.Size>>20, r.cfg.OpenWA.MaxMediaMB)
+	}
+	data, _, err := r.wa.DecryptMedia(ctx, m.Raw)
+	if err != nil {
+		return nil, fmt.Errorf("downloading WhatsApp media: %w", err)
+	}
+	if limit > 0 && int64(len(data)) > limit {
+		return nil, fmt.Errorf("attachment is %d MB, limit is %d MB", len(data)>>20, r.cfg.OpenWA.MaxMediaMB)
+	}
+	return data, nil
+}
+
+// notify posts a short relay notice in a WhatsApp chat.
+func (r *Relay) notify(ctx context.Context, chat, text string) {
+	if _, err := r.wa.SendText(ctx, chat, "⚠️ "+text); err != nil {
+		r.log.Warn("Could not post notice to WhatsApp", "chat", chat, "error", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+// seenSet remembers IDs for a while to drop duplicate deliveries.
+type seenSet struct {
+	mu   sync.Mutex
+	ttl  time.Duration
+	ids  map[string]time.Time
+	next time.Time
+}
+
+func newSeenSet(ttl time.Duration) *seenSet {
+	return &seenSet{ttl: ttl, ids: map[string]time.Time{}}
+}
+
+// add records id and reports whether it was new.
+func (s *seenSet) add(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if now.After(s.next) {
+		for k, t := range s.ids {
+			if now.Sub(t) > s.ttl {
+				delete(s.ids, k)
+			}
+		}
+		s.next = now.Add(time.Hour)
+	}
+	if _, ok := s.ids[id]; ok {
+		return false
+	}
+	s.ids[id] = now
+	return true
+}
+
+func appendLine(s, line string) string {
+	if s == "" {
+		return line
+	}
+	return s + "\n" + line
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func derefStr(s *string) string {
@@ -591,11 +626,4 @@ func derefStr(s *string) string {
 		return ""
 	}
 	return *s
-}
-
-func derefFloat64(f *float64) float64 {
-	if f == nil {
-		return 0
-	}
-	return *f
 }

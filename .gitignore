@@ -1,5 +1,5 @@
 # Binaries
-garmin-messenger-relay
+garmin-openwa-relay
 *.exe
 dist/
 
@@ -16,3 +16,12 @@ sessions/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local test artifacts
+*.test
+
+# Docker Compose local state
+docker-compose.yml
+.env
+openwa-sessions/
+relay-data/

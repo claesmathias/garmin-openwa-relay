@@ -13,15 +13,15 @@ COPY . .
 
 RUN CGO_ENABLED=0 go build \
     -ldflags "-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    -o /garmin-messenger-relay \
-    ./cmd/garmin-messenger-relay
+    -o /garmin-openwa-relay \
+    ./cmd/garmin-openwa-relay
 
 # Runtime stage
 FROM alpine:3.24
 
 RUN apk add --no-cache ca-certificates ffmpeg tzdata su-exec
 
-COPY --from=builder /garmin-messenger-relay /usr/local/bin/garmin-messenger-relay
+COPY --from=builder /garmin-openwa-relay /usr/local/bin/garmin-openwa-relay
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 

@@ -1,5 +1,5 @@
 [Unit]
-Description=Garmin Messenger Relay
+Description=Garmin OpenWA Relay
 After=network-online.target
 Wants=network-online.target
 
@@ -7,8 +7,8 @@ Wants=network-online.target
 Type=simple
 User=garmin-relay
 Group=garmin-relay
-WorkingDirectory=/opt/garmin-messenger-relay
-ExecStart=/opt/garmin-messenger-relay/garmin-messenger-relay run -config /opt/garmin-messenger-relay/config.yaml
+WorkingDirectory=/opt/garmin-openwa-relay
+ExecStart=/opt/garmin-openwa-relay/garmin-openwa-relay run -config /opt/garmin-openwa-relay/config.yaml
 Restart=on-failure
 RestartSec=10
 
@@ -16,7 +16,7 @@ RestartSec=10
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/opt/garmin-messenger-relay
+ReadWritePaths=/opt/garmin-openwa-relay
 PrivateTmp=true
 
 [Install]

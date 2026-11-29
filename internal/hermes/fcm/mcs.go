@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/palchrb/garmin-messenger-relay/internal/hermes/internal/mcspb"
+	"garmin-openwa-relay/internal/hermes/internal/mcspb"
 	"google.golang.org/protobuf/proto"
 )
 

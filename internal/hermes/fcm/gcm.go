@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/palchrb/garmin-messenger-relay/internal/hermes/internal/checkinpb"
+	"garmin-openwa-relay/internal/hermes/internal/checkinpb"
 	"google.golang.org/protobuf/proto"
 )
 

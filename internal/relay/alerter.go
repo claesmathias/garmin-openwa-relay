@@ -1,7 +1,7 @@
 package relay
 
 import (
-	"fmt"
+	"context"
 	"log/slog"
 	"sync"
 	"time"
@@ -12,14 +12,13 @@ type AlertType string
 
 const (
 	AlertSignalRDisconnect AlertType = "signalr_disconnect"
-	AlertIMAPAuthFailure   AlertType = "imap_auth_failure"
 	AlertSessionExpired    AlertType = "session_expired"
 )
 
-// Alerter sends email notifications for operational issues with cooldown
-// to avoid spamming the recipient.
+// Alerter posts operational alerts to a WhatsApp chat, with a per-type
+// cooldown. A nil *Alerter is valid and does nothing.
 type Alerter struct {
-	mailer   *Mailer
+	wa       *OpenWA
 	to       string
 	cooldown time.Duration
 	log      *slog.Logger
@@ -28,49 +27,37 @@ type Alerter struct {
 	lastSent map[AlertType]time.Time
 }
 
-// NewAlerter creates a new Alerter. Returns nil if alerts are not configured.
-func NewAlerter(cfg AlertsConfig, mailer *Mailer, log *slog.Logger) *Alerter {
-	if cfg.Email == "" {
+// NewAlerter returns nil when alerts are not configured.
+func NewAlerter(cfg AlertsConfig, wa *OpenWA, log *slog.Logger) *Alerter {
+	if cfg.WhatsApp == "" {
 		return nil
 	}
 	cooldown := time.Duration(cfg.CooldownMinutes) * time.Minute
-	if cooldown == 0 {
+	if cooldown <= 0 {
 		cooldown = 30 * time.Minute
 	}
-	return &Alerter{
-		mailer:   mailer,
-		to:       cfg.Email,
-		cooldown: cooldown,
-		log:      log,
-		lastSent: make(map[AlertType]time.Time),
-	}
+	return &Alerter{wa: wa, to: cfg.WhatsApp, cooldown: cooldown, log: log, lastSent: map[AlertType]time.Time{}}
 }
 
-// Send sends an alert email if the cooldown period for this alert type has elapsed.
-func (a *Alerter) Send(alertType AlertType, subject, body string) {
+// Send posts an alert unless one of the same type was sent within the cooldown.
+func (a *Alerter) Send(t AlertType, text string) {
 	if a == nil {
 		return
 	}
-
 	a.mu.Lock()
-	last, ok := a.lastSent[alertType]
-	if ok && time.Since(last) < a.cooldown {
+	if last, ok := a.lastSent[t]; ok && time.Since(last) < a.cooldown {
 		a.mu.Unlock()
-		a.log.Debug("Alert suppressed (cooldown)", "type", alertType)
+		a.log.Debug("Alert suppressed (cooldown)", "type", t)
 		return
 	}
-	a.lastSent[alertType] = time.Now()
+	a.lastSent[t] = time.Now()
 	a.mu.Unlock()
 
-	msg := Message{
-		To:      []string{a.to},
-		Subject: fmt.Sprintf("[garmin-relay alert] %s", subject),
-		Body:    body,
-	}
-
-	if err := a.mailer.Send(msg); err != nil {
-		a.log.Error("Failed to send alert email", "type", alertType, "err", err)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := a.wa.SendText(ctx, a.to, "⚠️ garmin-openwa-relay: "+text); err != nil {
+		a.log.Error("Failed to send WhatsApp alert", "type", t, "error", err)
 		return
 	}
-	a.log.Info("Alert email sent", "type", alertType, "to", a.to)
+	a.log.Info("Alert sent", "type", t, "to", a.to)
 }
