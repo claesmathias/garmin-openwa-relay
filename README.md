@@ -101,6 +101,22 @@ the example compose file, and swap `image:` for `build: .` in the `relay` servic
 
 To update: `docker compose pull && docker compose up -d`.
 
+### Health checks
+
+`docker compose ps` shows each service's health:
+
+- **openwa** is healthy when `GET /api/health/ready` succeeds (its API and database are up).
+  It says nothing about whether the WhatsApp session is paired; `relay status` shows that.
+- **relay** waits for OpenWA to be healthy before it starts. It serves `GET /healthz` on the
+  webhook listener (`openwa.webhook.listen`), which returns JSON such as
+  `{"status":"ok","garmin":"connected"}`. It answers `503` (`"status":"unhealthy"`) once the
+  Garmin connection has been down for 5 minutes. While it reconnects within that window it
+  reports `"degraded"` with `200`. The image's `HEALTHCHECK` runs `garmin-openwa-relay healthcheck`,
+  which queries that endpoint on loopback, so it works without publishing a port.
+
+Docker Compose does not restart unhealthy containers by itself. The status is there for
+`docker compose ps`, monitoring, or a tool such as autoheal.
+
 ### Using an existing OpenWA
 
 If OpenWA already runs elsewhere (another compose project), drop the `openwa` service:
@@ -171,6 +187,7 @@ alerts:   { whatsapp: "4791234567@c.us", cooldown_minutes: 30 }   # optional
 | `run` | Start the relay (the default) |
 | `status` | Check the config, the Garmin session, the OpenWA session and webhook, and list the mappings |
 | `test-whatsapp [-to <chatId>]` | Send a test message to every mapped chat |
+| `healthcheck [-url <url>]` | Exit 0 if the running relay reports healthy (used by the Docker healthcheck) |
 | `version` | Print version information |
 
 Every command accepts `-config <path>` (the default is `config.yaml`; in Docker it is `/data/config.yaml`).

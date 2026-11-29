@@ -58,6 +58,7 @@ type Relay struct {
 	waQ     chan *WAMessage
 	seen    *seenSet
 	httpSrv *http.Server
+	health  *health
 }
 
 // New creates a Relay. Call Resume, then Run.
@@ -97,6 +98,7 @@ func newRelay(cfg *Config, log *slog.Logger, garmin garminAPI, wa whatsApp, stor
 		garminQ:       make(chan gm.MessageModel, 100),
 		waQ:           make(chan *WAMessage, 100),
 		seen:          newSeenSet(24 * time.Hour),
+		health:        newHealth(nil),
 	}
 	for _, m := range cfg.Mappings {
 		r.byGarmin[m.Garmin] = m
@@ -154,6 +156,7 @@ func (r *Relay) Run(ctx context.Context) error {
 	var disconnectTimer *time.Timer
 	r.sr.OnOpen(func() {
 		r.log.Info("SignalR connected")
+		r.health.setConnected(true)
 		disconnectMu.Lock()
 		if disconnectTimer != nil {
 			disconnectTimer.Stop()
@@ -163,6 +166,7 @@ func (r *Relay) Run(ctx context.Context) error {
 	})
 	r.sr.OnClose(func() {
 		r.log.Warn("SignalR disconnected — will reconnect automatically")
+		r.health.setConnected(false)
 		disconnectMu.Lock()
 		if disconnectTimer == nil {
 			disconnectTimer = time.AfterFunc(5*time.Minute, func() {
@@ -200,7 +204,9 @@ func (r *Relay) startWebhookServer(ctx context.Context, sessionID string) error 
 		Deliver:   r.onWebhook,
 		Log:       r.log,
 	})
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	// /healthz: 200 while Garmin is connected or has been down for less than
+	// garminUnhealthyAfter, 503 after that. Used by the Docker healthcheck.
+	mux.Handle("/healthz", r.health)
 
 	ln, err := net.Listen("tcp", wh.Listen)
 	if err != nil {
