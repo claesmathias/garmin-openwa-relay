@@ -10,8 +10,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/palchrb/garmin-messenger-relay/internal/hermes/internal/checkinpb"
-	"github.com/palchrb/garmin-messenger-relay/internal/hermes/internal/mcspb"
+	"garmin-openwa-relay/internal/hermes/internal/checkinpb"
+	"garmin-openwa-relay/internal/hermes/internal/mcspb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"

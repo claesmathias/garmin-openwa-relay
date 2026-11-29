@@ -3,10 +3,10 @@ set -e
 
 # If the first argument is a known subcommand or flag, prepend the binary name.
 # This allows: docker run ... login -config /data/config.yaml
-# instead of:  docker run ... garmin-messenger-relay login -config /data/config.yaml
+# instead of:  docker run ... garmin-openwa-relay login -config /data/config.yaml
 case "$1" in
-    run|login|logout|status|test-smtp|init|version|help|-*)
-        set -- garmin-messenger-relay "$@"
+    run|login|logout|status|test-whatsapp|init|version|help|-*)
+        set -- garmin-openwa-relay "$@"
         ;;
 esac
 

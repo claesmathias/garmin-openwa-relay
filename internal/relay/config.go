@@ -4,15 +4,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
 
-// Config is the top-level configuration for garmin-messenger-relay.
+// Config is the top-level configuration for garmin-openwa-relay.
 type Config struct {
 	Garmin     GarminConfig     `yaml:"garmin"`
-	SMTP       SMTPConfig       `yaml:"smtp"`
-	IMAP       IMAPConfig       `yaml:"imap"`
+	OpenWA     OpenWAConfig     `yaml:"openwa"`
+	Mappings   []Mapping        `yaml:"mappings"`
+	Fallback   FallbackConfig   `yaml:"fallback"`
 	Forwarding ForwardingConfig `yaml:"forwarding"`
 	Alerts     AlertsConfig     `yaml:"alerts"`
 	Log        LogConfig        `yaml:"log"`
@@ -27,104 +30,81 @@ type GarminConfig struct {
 	SessionDir string `yaml:"session_dir"`
 }
 
-// SMTPConfig holds outgoing mail server settings.
-type SMTPConfig struct {
-	Host     string `yaml:"host"`
-	Port     int    `yaml:"port"`
-	Username string `yaml:"username"`
-	Password string `yaml:"password"`
-	// From is the sender address, e.g. "Garmin Forwarder <garmin@example.com>".
-	From string `yaml:"from"`
-	// TLS controls the connection security: "none", "starttls", or "ssl".
-	// Defaults to "starttls".
-	TLS string `yaml:"tls"`
+// OpenWAConfig points at an open-wa/wa-automate EASY API server.
+type OpenWAConfig struct {
+	// URL is the base URL of the EASY API, e.g. "http://127.0.0.1:8080".
+	URL string `yaml:"url"`
+	// APIKey is sent as the X-API-Key header (the server's --api-key / WA_API_KEY).
+	APIKey string `yaml:"api_key"`
+	// MaxMediaMB is the largest WhatsApp media file forwarded to Garmin. Defaults to 5.
+	MaxMediaMB int `yaml:"max_media_mb"`
 }
 
-// IMAPConfig holds inbound mail settings for receiving replies.
-type IMAPConfig struct {
-	Host     string `yaml:"host"`
-	Port     int    `yaml:"port"`
-	Username string `yaml:"username"`
-	Password string `yaml:"password"`
-	// ReplyWindowDays is how many days old a reply can be before it is ignored.
-	// Defaults to 7.
-	ReplyWindowDays int `yaml:"reply_window_days"`
-	// MaxAttachmentMB is the maximum size in MB of an inbound media attachment.
-	// Defaults to 5.
-	MaxAttachmentMB int `yaml:"max_attachment_mb"`
+// Mapping pairs one Garmin sender with one WhatsApp chat. Traffic flows both
+// ways: messages from Garmin go to the chat, and messages in the chat go back
+// to the Garmin sender.
+type Mapping struct {
+	// Name labels the Garmin side in WhatsApp, e.g. "Dad (inReach)".
+	Name string `yaml:"name"`
+	// Garmin is the sender address as Garmin reports it: an E.164 phone number
+	// for app users, or the inReach address/IMEI for devices.
+	Garmin string `yaml:"garmin"`
+	// WhatsApp is the chat ID: "<digits>@c.us" for a person, "<id>@g.us" for a group.
+	WhatsApp string `yaml:"whatsapp"`
 }
 
-// ForwardingConfig controls where and how messages are forwarded.
+// FallbackConfig is an optional catch-all chat for Garmin senders with no mapping.
+type FallbackConfig struct {
+	// WhatsApp is the chat that receives messages from unmapped senders.
+	// Replies in this chat must quote the forwarded message. Empty = drop.
+	WhatsApp string `yaml:"whatsapp"`
+}
+
+// ForwardingConfig controls what is forwarded.
 type ForwardingConfig struct {
-	// DefaultRecipients is the list of email addresses that receive all messages.
-	DefaultRecipients []string `yaml:"default_recipients"`
-	// CaptionRouting enables parsing email addresses from media captions.
-	// When true, email addresses found in a caption are added as recipients.
-	CaptionRouting bool `yaml:"caption_routing"`
-	// CaptionRoutingReplacesDefault, when true, sends only to caption-parsed
-	// addresses instead of merging with DefaultRecipients.
-	CaptionRoutingReplacesDefault bool `yaml:"caption_routing_replaces_default"`
-	// ForwardText enables forwarding plain text messages.
-	ForwardText bool `yaml:"forward_text"`
-	// ForwardMedia enables forwarding media attachments (images, audio).
-	ForwardMedia bool `yaml:"forward_media"`
-	// ForwardLocation enables forwarding location data.
+	ForwardText     bool `yaml:"forward_text"`
+	ForwardMedia    bool `yaml:"forward_media"`
 	ForwardLocation bool `yaml:"forward_location"`
+	// ReplyWindowDays is how long a forwarded message can still be quoted to
+	// route a reply. Defaults to 7.
+	ReplyWindowDays int `yaml:"reply_window_days"`
+	// PrefixSenderName adds "Name: " to WhatsApp→Garmin text coming from a
+	// group chat, so the inReach user can tell participants apart. Defaults to true.
+	PrefixSenderName bool `yaml:"prefix_sender_name"`
 }
 
 // LogConfig controls logging output.
 type LogConfig struct {
-	// Level is the minimum log level: "debug", "info", "warn", "error".
-	// Defaults to "info".
+	// Level is the minimum log level: "trace", "debug", "info", "warn", "error".
 	Level string `yaml:"level"`
 	// Pretty enables human-readable log output instead of JSON.
 	Pretty bool `yaml:"pretty"`
 }
 
-// AlertsConfig controls email notifications for operational issues.
+// AlertsConfig controls WhatsApp notifications for operational issues.
 type AlertsConfig struct {
-	// Email is the address to send alert notifications to.
-	// Leave empty to disable alerts.
-	Email string `yaml:"email"`
+	// WhatsApp is the chat ID that receives alerts. Empty disables alerts.
+	WhatsApp string `yaml:"whatsapp"`
 	// CooldownMinutes is the minimum time between repeated alerts of the same type.
-	// Defaults to 30.
 	CooldownMinutes int `yaml:"cooldown_minutes"`
 }
 
-// AlertsEnabled reports whether alert notifications are configured.
-func (c *Config) AlertsEnabled() bool {
-	return c.Alerts.Email != ""
-}
+var chatIDRegexp = regexp.MustCompile(`^(\d+(-\d+)?@(c|g)\.us|\d+@lid)$`)
 
 // DefaultConfig returns a Config with sensible defaults.
 func DefaultConfig() Config {
 	return Config{
-		Garmin: GarminConfig{
-			SessionDir: "./sessions",
-		},
-		SMTP: SMTPConfig{
-			Port: 587,
-			TLS:  "starttls",
-		},
+		Garmin: GarminConfig{SessionDir: "./sessions"},
+		OpenWA: OpenWAConfig{URL: "http://127.0.0.1:8080", MaxMediaMB: 5},
 		Forwarding: ForwardingConfig{
-			CaptionRouting:                true,
-			CaptionRoutingReplacesDefault: false,
-			ForwardText:                   true,
-			ForwardMedia:                  true,
-			ForwardLocation:               true,
+			ForwardText:      true,
+			ForwardMedia:     true,
+			ForwardLocation:  true,
+			ReplyWindowDays:  7,
+			PrefixSenderName: true,
 		},
-		IMAP: IMAPConfig{
-			Port:            993,
-			ReplyWindowDays: 7,
-			MaxAttachmentMB: 5,
-		},
-		Alerts: AlertsConfig{
-			CooldownMinutes: 30,
-		},
-		Log: LogConfig{
-			Level:  "info",
-			Pretty: false,
-		},
+		Alerts: AlertsConfig{CooldownMinutes: 30},
+		Log:    LogConfig{Level: "info"},
 	}
 }
 
@@ -136,120 +116,141 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading config file %s: %w", path, err)
 	}
-
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parsing config file %s: %w", path, err)
 	}
 
-	// Resolve relative session_dir relative to the config file's directory,
-	// so that "./sessions" always lands next to the config file regardless of CWD.
+	// Resolve relative session_dir against the config file's directory.
 	if cfg.Garmin.SessionDir != "" && !filepath.IsAbs(cfg.Garmin.SessionDir) {
-		cfgDir := filepath.Dir(path)
-		cfg.Garmin.SessionDir = filepath.Join(cfgDir, cfg.Garmin.SessionDir)
+		cfg.Garmin.SessionDir = filepath.Join(filepath.Dir(path), cfg.Garmin.SessionDir)
 	}
-
+	cfg.normalize()
 	return &cfg, nil
 }
 
-// Validate checks that required config fields are present.
+func (c *Config) normalize() {
+	c.OpenWA.URL = strings.TrimRight(strings.TrimSpace(c.OpenWA.URL), "/")
+	for i := range c.Mappings {
+		c.Mappings[i].Garmin = normalizeGarminAddr(c.Mappings[i].Garmin)
+		c.Mappings[i].WhatsApp = strings.TrimSpace(c.Mappings[i].WhatsApp)
+	}
+	c.Fallback.WhatsApp = strings.TrimSpace(c.Fallback.WhatsApp)
+	c.Alerts.WhatsApp = strings.TrimSpace(c.Alerts.WhatsApp)
+}
+
+// Validate checks that required config fields are present and consistent.
 func (c *Config) Validate() error {
 	if c.Garmin.Phone == "" {
 		return fmt.Errorf("garmin.phone is required")
 	}
-	if c.SMTP.Host == "" {
-		return fmt.Errorf("smtp.host is required")
+	if c.OpenWA.URL == "" {
+		return fmt.Errorf("openwa.url is required")
 	}
-	if c.SMTP.From == "" {
-		return fmt.Errorf("smtp.from is required")
+	if len(c.Mappings) == 0 && c.Fallback.WhatsApp == "" {
+		return fmt.Errorf("configure at least one entry in mappings, or fallback.whatsapp")
 	}
-	if c.SMTP.Port == 0 {
-		return fmt.Errorf("smtp.port is required")
-	}
-	if len(c.Forwarding.DefaultRecipients) == 0 && !c.Forwarding.CaptionRouting {
-		return fmt.Errorf("forwarding.default_recipients must have at least one entry when caption_routing is false")
-	}
-	switch c.SMTP.TLS {
-	case "none", "starttls", "ssl":
-	default:
-		return fmt.Errorf("smtp.tls must be one of: none, starttls, ssl (got %q)", c.SMTP.TLS)
-	}
-	if c.IMAP.Host != "" {
-		if c.IMAP.Port == 0 {
-			return fmt.Errorf("imap.port is required when imap.host is set")
+	seen := map[string]bool{}
+	for i, m := range c.Mappings {
+		if m.Garmin == "" {
+			return fmt.Errorf("mappings[%d].garmin is required", i)
 		}
-		if c.IMAP.Username == "" {
-			return fmt.Errorf("imap.username is required when imap.host is set")
+		if !chatIDRegexp.MatchString(m.WhatsApp) {
+			return fmt.Errorf("mappings[%d].whatsapp %q is not a chat ID (want e.g. 4712345678@c.us or ...@g.us)", i, m.WhatsApp)
 		}
+		if seen[m.Garmin] {
+			return fmt.Errorf("mappings[%d].garmin %q is mapped more than once", i, m.Garmin)
+		}
+		seen[m.Garmin] = true
+	}
+	if id := c.Fallback.WhatsApp; id != "" && !chatIDRegexp.MatchString(id) {
+		return fmt.Errorf("fallback.whatsapp %q is not a chat ID", id)
+	}
+	if id := c.Alerts.WhatsApp; id != "" && !chatIDRegexp.MatchString(id) {
+		return fmt.Errorf("alerts.whatsapp %q is not a chat ID", id)
 	}
 	return nil
 }
 
-// IMAPEnabled reports whether inbound reply handling is configured.
-func (c *Config) IMAPEnabled() bool {
-	return c.IMAP.Host != ""
+// normalizeGarminAddr makes Garmin addresses comparable: phone numbers lose
+// spaces, dashes and parentheses; anything else (e.g. inReach email-style
+// addresses) is lowercased.
+func normalizeGarminAddr(s string) string {
+	s = strings.TrimSpace(s)
+	stripped := strings.NewReplacer(" ", "", "-", "", "(", "", ")", "").Replace(s)
+	if strings.HasPrefix(stripped, "+") || isDigits(stripped) {
+		return stripped
+	}
+	return strings.ToLower(s)
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // WriteExample writes an example config file to path.
 func WriteExample(path string) error {
-	example := `# garmin-messenger-relay configuration
-# Run "garmin-messenger-relay login" to authenticate after editing this file.
+	return os.WriteFile(path, []byte(ExampleConfig), 0o600)
+}
+
+// ExampleConfig is the annotated example written by "init".
+const ExampleConfig = `# garmin-openwa-relay configuration
+# Run "garmin-openwa-relay login" to authenticate with Garmin after editing this file.
 
 garmin:
-  # E.164 phone number registered with the Garmin Messenger app.
+  # E.164 phone number registered with Garmin Messenger (the relay's own account).
   phone: "+4712345678"
   # Directory where the Garmin session token is stored.
   session_dir: "./sessions"
 
-smtp:
-  host: "smtp.gmail.com"
-  port: 587
-  username: "you@gmail.com"
-  # For Gmail: use an App Password (https://myaccount.google.com/apppasswords).
-  password: "your-app-password"
-  from: "Garmin Forwarder <you@gmail.com>"
-  # tls: none | starttls | ssl
-  tls: "starttls"
+openwa:
+  # open-wa/wa-automate EASY API (e.g. the openwa/wa-automate Docker image).
+  url: "http://127.0.0.1:8080"
+  # Same value as the server's WA_API_KEY / --api-key.
+  api_key: "replace-with-a-long-random-key"
+  # Largest WhatsApp media file (MB) forwarded to Garmin. Satellite data is expensive.
+  max_media_mb: 5
 
-# IMAP settings for receiving replies (optional but recommended for two-way messaging).
-# Use the same account as SMTP. For Gmail, generate an App Password.
-imap:
-  host: "imap.gmail.com"
-  port: 993
-  username: "you@gmail.com"
-  password: "your-app-password"
-  reply_window_days: 7     # ignore replies older than this
-  max_attachment_mb: 5     # reject inbound attachments larger than this
+# One entry per Garmin sender. Messages flow both ways between the pair.
+#   garmin:   the sender as Garmin reports it (phone for app users, inReach address for devices)
+#   whatsapp: chat ID — "<country code + number>@c.us" for a person, "<id>@g.us" for a group
+# Only chats listed here (and the fallback) can send to Garmin.
+mappings:
+  - name: "Dad (inReach)"
+    garmin: "+4798765432"
+    whatsapp: "4791234567@c.us"
+  # - name: "Expedition"
+  #   garmin: "+4711112222"
+  #   whatsapp: "120363012345678901@g.us"
+
+# Optional catch-all chat for Garmin senders without a mapping. Replies there
+# must quote (reply to) the forwarded message so the relay knows where to send them.
+fallback:
+  whatsapp: ""
 
 forwarding:
-  # All incoming messages are forwarded to these addresses.
-  default_recipients:
-    - "you@example.com"
-
-  # If true, email addresses found in a media caption are also used as recipients.
-  # Example: send a photo with caption "check this out admin@example.com" to route
-  # that specific message to admin@example.com in addition to default_recipients.
-  caption_routing: true
-
-  # If true, caption-parsed addresses REPLACE default_recipients for that message.
-  # If false (default), caption addresses are ADDED to default_recipients.
-  caption_routing_replaces_default: false
-
-  # Control which message types are forwarded.
   forward_text: true
   forward_media: true
   forward_location: true
+  # How long a forwarded message can be quoted to route a reply.
+  reply_window_days: 7
+  # Prefix group-chat messages sent to Garmin with the WhatsApp sender's name.
+  prefix_sender_name: true
 
 log:
   # level: trace | debug | info | warn | error
   level: "info"
-  # pretty: true for human-readable output, false for JSON (better for log aggregators).
   pretty: true
 
-# Optional: receive email alerts when something goes wrong (Garmin disconnected,
-# IMAP auth failure, session expired). Leave empty to disable.
+# Optional: WhatsApp alerts for operational issues (Garmin disconnected, session expired).
 # alerts:
-#   email: "admin@example.com"
+#   whatsapp: "4791234567@c.us"
 #   cooldown_minutes: 30
 `
-	return os.WriteFile(path, []byte(example), 0o644)
-}

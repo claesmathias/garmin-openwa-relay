@@ -1,0 +1,28 @@
+# NOTE: the stock openwa/wa-automate:latest image currently fails to start with v5 (see README "Known issue").
+# open-wa (WhatsApp) + garmin-openwa-relay.
+#   cp docker-compose.example.yml docker-compose.yml
+#   echo "WA_API_KEY=$(openssl rand -hex 24)" > .env      # same value goes in relay-data/config.yaml
+services:
+  openwa:
+    image: openwa/wa-automate:latest
+    init: true
+    restart: unless-stopped
+    environment:
+      WA_SESSION_ID: garmin-relay
+      WA_SESSION_DATA_PATH: /sessions
+      WA_API_KEY: ${WA_API_KEY:?set WA_API_KEY in .env}
+    volumes:
+      - ./openwa-sessions:/sessions
+    # Only for pairing (QR code) and the API explorer at /api-docs/.
+    # Keep it on loopback: /health can expose the pairing QR.
+    ports:
+      - "127.0.0.1:8080:8080"
+
+  relay:
+    build: .
+    # image: ghcr.io/<you>/garmin-openwa-relay:latest
+    restart: unless-stopped
+    depends_on:
+      - openwa
+    volumes:
+      - ./relay-data:/data

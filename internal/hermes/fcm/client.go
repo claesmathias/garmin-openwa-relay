@@ -17,8 +17,8 @@ import (
 	"sync"
 	"time"
 
-	gm "github.com/palchrb/garmin-messenger-relay/internal/hermes"
-	"github.com/palchrb/garmin-messenger-relay/internal/hermes/internal/mcspb"
+	gm "garmin-openwa-relay/internal/hermes"
+	"garmin-openwa-relay/internal/hermes/internal/mcspb"
 )
 
 // Event is a marker interface for FCM push notification events.

@@ -1,12 +1,10 @@
-module github.com/palchrb/garmin-messenger-relay
+module garmin-openwa-relay
 
 go 1.27.0
 
 toolchain go1.27.4
 
 require (
-	github.com/emersion/go-imap/v2 v2.0.0-beta.9
-	github.com/emersion/go-message v0.18.2
 	github.com/google/uuid v1.6.0
 	github.com/philippseith/signalr v0.11.0
 	github.com/rs/zerolog v1.35.1
@@ -19,7 +17,6 @@ require (
 	github.com/cenkalti/backoff/v4 v4.3.0 // indirect
 	github.com/coder/websocket v1.8.15 // indirect
 	github.com/dunglas/httpsfv v1.1.1 // indirect
-	github.com/emersion/go-sasl v0.0.0-20241020182733-b788ff22d5a6 // indirect
 	github.com/go-kit/log v0.2.1 // indirect
 	github.com/go-logfmt/logfmt v0.6.1 // indirect
 	github.com/mattn/go-colorable v0.1.14 // indirect
