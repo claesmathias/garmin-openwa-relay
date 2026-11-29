@@ -19,6 +19,14 @@ services:
     # Dashboard (pairing, API keys). Keep it on loopback.
     ports:
       - "127.0.0.1:2785:2785"
+    # Ready = API up and its database reachable. The image ships the same check;
+    # it is spelled out here so the relay can wait on it. Keep the port in sync with PORT.
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:2785/api/health/ready"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
 
   relay:
     image: ghcr.io/claesmathias/garmin-openwa-relay:latest
@@ -26,7 +34,16 @@ services:
     # build: .
     restart: unless-stopped
     depends_on:
-      - openwa
+      openwa:
+        condition: service_healthy
+    # Unhealthy when Garmin has been disconnected for 5+ minutes (see /healthz).
+    # Same as the image's HEALTHCHECK; adjust the timings here.
+    healthcheck:
+      test: ["CMD", "garmin-openwa-relay", "healthcheck", "-config", "/data/config.yaml"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
     # config.yaml: openwa.url = http://openwa:2785,
     #              openwa.webhook.url = http://relay:8090/webhooks/openwa
     # No port needs publishing: OpenWA reaches the relay over the compose network.

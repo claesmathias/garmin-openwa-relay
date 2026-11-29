@@ -5,7 +5,7 @@ set -e
 # This allows: docker run ... login -config /data/config.yaml
 # instead of:  docker run ... garmin-openwa-relay login -config /data/config.yaml
 case "$1" in
-    run|login|logout|status|test-whatsapp|init|version|help|-*)
+    run|login|logout|status|test-whatsapp|healthcheck|init|version|help|-*)
         set -- garmin-openwa-relay "$@"
         ;;
 esac

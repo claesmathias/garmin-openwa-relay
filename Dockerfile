@@ -32,4 +32,8 @@ VOLUME ["/data"]
 
 ENTRYPOINT ["docker-entrypoint.sh"]
 EXPOSE 8090
+# Probes the relay's /healthz on loopback (port from openwa.webhook.listen).
+# Unhealthy when Garmin has been disconnected for 5+ minutes.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD ["garmin-openwa-relay", "healthcheck", "-config", "/data/config.yaml"]
 CMD ["run", "-config", "/data/config.yaml"]

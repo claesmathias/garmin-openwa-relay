@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -46,6 +48,8 @@ func main() {
 		cmdStatus()
 	case "test-whatsapp":
 		cmdTestWhatsApp()
+	case "healthcheck":
+		cmdHealthcheck()
 	case "version":
 		fmt.Printf("garmin-openwa-relay %s (commit %s, built %s)\n", Version, Commit, BuildTime)
 	case "help", "-h", "--help":
@@ -70,11 +74,13 @@ Commands:
   run            Start the relay (default command)
   status         Check the Garmin session and the OpenWA session/webhook
   test-whatsapp  Send a test message to every mapped WhatsApp chat
+  healthcheck    Exit 0 if the running relay reports healthy (for Docker)
   version        Print version information
 
 Flags:
   -config <path>   Path to config file (default: config.yaml)
   -to <chatId>     (test-whatsapp) send only to this chat
+  -url <url>       (healthcheck) health URL (default: from openwa.webhook.listen)
 `)
 }
 
@@ -346,4 +352,31 @@ func cmdRun() {
 		os.Exit(1)
 	}
 	log.Info().Msg("Shutdown complete")
+}
+
+// cmdHealthcheck queries the running relay's /healthz and exits 0 when it
+// answers 200, 1 otherwise. It needs no network access beyond loopback.
+func cmdHealthcheck() {
+	url := flagValue("url", "")
+	if url == "" {
+		cfg, err := relay.Load(flagValue("config", defaultConfig))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "unhealthy: loading config: %v\n", err)
+			os.Exit(1)
+		}
+		url = relay.HealthURL(cfg.OpenWA.Webhook.Listen)
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Get(url)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "unhealthy: %v\n", err)
+		os.Exit(1)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	fmt.Print(string(body))
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "unhealthy: HTTP %d\n", resp.StatusCode)
+		os.Exit(1)
+	}
 }
