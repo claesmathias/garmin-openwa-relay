@@ -55,9 +55,11 @@ Garmin.
 
 Each [release](https://github.com/claesmathias/garmin-openwa-relay/releases) publishes:
 
-- a multi-arch Docker image (linux/amd64, linux/arm64):
-  `ghcr.io/claesmathias/garmin-openwa-relay:<version>`, also tagged `latest`, `<major>.<minor>`
-  and `<major>`;
+- a multi-arch Docker image (linux/amd64, linux/arm64), on two registries:
+  - Docker Hub: [`claesmathias/garmin-openwa-relay`](https://hub.docker.com/r/claesmathias/garmin-openwa-relay)
+  - GitHub Container Registry: `ghcr.io/claesmathias/garmin-openwa-relay`
+
+  Tags: `<version>` (e.g. `0.2.1`), `<major>.<minor>`, `<major>` and `latest`;
 - standalone binaries for Linux (amd64, arm64), macOS (amd64, arm64) and Windows (amd64).
   These need ffmpeg with an AV1 encoder on the `PATH` (see [Build from source](#build-from-source)).
 
@@ -98,6 +100,9 @@ already excludes them, as well as `docker-compose.yml` and `config.yaml`).
 
 To build the relay from a checkout instead of pulling the image, clone the repo, copy
 the example compose file, and swap `image:` for `build: .` in the `relay` service.
+
+The example pulls from GitHub Container Registry. To use Docker Hub instead, set the relay's
+image to `claesmathias/garmin-openwa-relay:latest` (or pin a version).
 
 To update: `docker compose pull && docker compose up -d`.
 
