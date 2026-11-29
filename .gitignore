@@ -1,5 +1,5 @@
 # Binaries
-garmin-openwa-relay
+/garmin-openwa-relay
 *.exe
 dist/
 
@@ -23,5 +23,8 @@ Thumbs.db
 # Docker Compose local state
 docker-compose.yml
 .env
-openwa-sessions/
+openwa-data/
 relay-data/
+
+# Claude Code local settings
+.claude/settings.local.json

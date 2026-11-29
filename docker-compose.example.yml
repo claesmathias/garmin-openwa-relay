@@ -1,28 +1,34 @@
-# NOTE: the stock openwa/wa-automate:latest image currently fails to start with v5 (see README "Known issue").
-# open-wa (WhatsApp) + garmin-openwa-relay.
+# OpenWA (WhatsApp gateway) + garmin-openwa-relay.
 #   cp docker-compose.example.yml docker-compose.yml
-#   echo "WA_API_KEY=$(openssl rand -hex 24)" > .env      # same value goes in relay-data/config.yaml
+# If you already run OpenWA in another compose project, drop the openwa service,
+# put the relay on the same Docker network, and point openwa.url at it.
 services:
   openwa:
-    image: openwa/wa-automate:latest
-    init: true
+    image: ghcr.io/rmyndharis/openwa:latest
     restart: unless-stopped
     environment:
-      WA_SESSION_ID: garmin-relay
-      WA_SESSION_DATA_PATH: /sessions
-      WA_API_KEY: ${WA_API_KEY:?set WA_API_KEY in .env}
+      ENGINE_TYPE: baileys
+      DATABASE_TYPE: sqlite
+      PORT: "2785"
+      # OpenWA refuses webhooks to private hosts unless they are listed here.
+      SSRF_ALLOWED_HOSTS: relay
+      # The dashboard is served over plain HTTP on loopback; without this it renders blank.
+      CSP_UPGRADE_INSECURE_REQUESTS: "false"
     volumes:
-      - ./openwa-sessions:/sessions
-    # Only for pairing (QR code) and the API explorer at /api-docs/.
-    # Keep it on loopback: /health can expose the pairing QR.
+      - ./openwa-data:/app/data
+    # Dashboard (pairing, API keys). Keep it on loopback.
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:2785:2785"
 
   relay:
-    build: .
-    # image: ghcr.io/<you>/garmin-openwa-relay:latest
+    image: ghcr.io/claesmathias/garmin-openwa-relay:latest
+    # Or build from this checkout instead:
+    # build: .
     restart: unless-stopped
     depends_on:
       - openwa
+    # config.yaml: openwa.url = http://openwa:2785,
+    #              openwa.webhook.url = http://relay:8090/webhooks/openwa
+    # No port needs publishing: OpenWA reaches the relay over the compose network.
     volumes:
       - ./relay-data:/data

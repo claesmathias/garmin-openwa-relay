@@ -1,7 +1,7 @@
 # garmin-openwa-relay
 
 Relay Garmin Messenger (inReach) messages to WhatsApp and back, through an
-[open-wa/wa-automate](https://github.com/open-wa/wa-automate-nodejs) EASY API server.
+[OpenWA](https://github.com/rmyndharis/OpenWA) gateway.
 
 This is a fork of [palchrb/garmin-messenger-relay](https://github.com/palchrb/garmin-messenger-relay)
 (MIT). The Garmin side (the Hermes client in `internal/hermes`, SMS login, SignalR, media)
@@ -10,8 +10,8 @@ affiliated with Garmin or WhatsApp. Use it at your own risk, and test it before 
 rely on it: satellite messages can be expensive.
 
 ```
-Garmin inReach ──SignalR──▶ garmin-openwa-relay ──REST──▶ open-wa ──▶ WhatsApp chat
-               ◀──REST────                       ◀──SSE───
+Garmin inReach ──SignalR──▶ garmin-openwa-relay ──REST─────▶ OpenWA ──▶ WhatsApp chat
+               ◀──REST────                       ◀──webhook──
 ```
 
 ## How routing works
@@ -30,10 +30,11 @@ each sender's name, and replies must quote a message so the relay knows who they
 are for. Quoting a message always routes the reply to its original Garmin sender,
 but only from the chat that message was posted in.
 
-**Use a dedicated WhatsApp number for open-wa.** The relay ignores messages that the
-open-wa account sends itself (`fromMe`), because otherwise it would forward its
+**Use a dedicated WhatsApp session for the relay.** The relay ignores messages that the
+session's own account sends (`fromMe`), because otherwise it would forward its
 own messages back. People talk to the Garmin user by messaging that number, or
-in a group that number belongs to.
+in a group that number belongs to. Which OpenWA session is used is set by
+`openwa.session` (its name or UUID).
 
 ### What gets relayed
 
@@ -50,28 +51,36 @@ Messages that fail to reach Garmin get a ⚠️ notice in the WhatsApp chat. Aft
 Garmin message has been posted to WhatsApp, the relay marks it as delivered in
 Garmin.
 
+## Install
+
+Each [release](https://github.com/claesmathias/garmin-openwa-relay/releases) publishes:
+
+- a multi-arch Docker image (linux/amd64, linux/arm64):
+  `ghcr.io/claesmathias/garmin-openwa-relay:<version>`, also tagged `latest`, `<major>.<minor>`
+  and `<major>`;
+- standalone binaries for Linux (amd64, arm64), macOS (amd64, arm64) and Windows (amd64).
+  These need ffmpeg with an AV1 encoder on the `PATH` (see [Build from source](#build-from-source)).
+
 ## Setup with Docker Compose
 
-> **Known issue (Nov 2026):** the stock `openwa/wa-automate:latest` image currently
-> exits on start. It upgrades itself to npm `latest` (v5.15.0) and then launches the v4
-> entry point `bin/server.js`, which v5 no longer ships. Pinning `W_A_V` to 4.x avoids the
-> crash, but this relay speaks the v5 API. A pinned v5 open-wa image is in progress. Until
-> then, run open-wa v5 yourself (`npx @open-wa/wa-automate@5 --api-key …`) and point
-> `openwa.url` at it.
+You only need [docker-compose.example.yml](docker-compose.example.yml) from this repo. It runs
+OpenWA and the published relay image side by side.
 
 ```bash
-git clone <this repo> garmin-openwa-relay && cd garmin-openwa-relay
-cp docker-compose.example.yml docker-compose.yml
-echo "WA_API_KEY=$(openssl rand -hex 24)" > .env
+mkdir garmin-openwa-relay && cd garmin-openwa-relay
+curl -fsSLo docker-compose.yml \
+  https://raw.githubusercontent.com/claesmathias/garmin-openwa-relay/main/docker-compose.example.yml
 
-# 1. Pair WhatsApp: start open-wa and scan the QR code with the relay's WhatsApp number.
+# 1. Start OpenWA and open the dashboard at http://127.0.0.1:2785. On its first start
+#    OpenWA logs an API key (docker compose logs openwa). Create a session there and pair
+#    it with the relay's WhatsApp number. You can create a separate key with the operator role.
 docker compose up -d openwa
-docker compose logs -f openwa          # find the pairing QR here, or at http://127.0.0.1:8080/health
 
 # 2. Configure the relay.
 mkdir -p relay-data
 docker compose run --rm relay init     # writes relay-data/config.yaml
-#    Edit it: garmin.phone, openwa.url = http://openwa:8080, openwa.api_key = the WA_API_KEY from .env, mappings.
+#    Edit it: garmin.phone, openwa.api_key, openwa.session, openwa.webhook.secret
+#    (openssl rand -hex 24), and the mappings.
 
 # 3. Log in to Garmin (one time; an SMS code is sent to garmin.phone).
 docker compose run --rm relay login
@@ -83,12 +92,48 @@ docker compose up -d relay
 docker compose logs -f relay
 ```
 
+`relay-data/` holds the config and the Garmin session. `openwa-data/` holds the WhatsApp
+pairing. Both are secrets, so keep them out of version control (this repo's `.gitignore`
+already excludes them, as well as `docker-compose.yml` and `config.yaml`).
+
+To build the relay from a checkout instead of pulling the image, clone the repo, copy
+the example compose file, and swap `image:` for `build: .` in the `relay` service.
+
+To update: `docker compose pull && docker compose up -d`.
+
+### Using an existing OpenWA
+
+If OpenWA already runs elsewhere (another compose project), drop the `openwa` service:
+
+- Put the relay on a Docker network OpenWA can reach, and set `openwa.url` to OpenWA's address
+  (e.g. `http://openwa:2785`).
+- Set `openwa.webhook.url` to an address *OpenWA* can reach the relay on, e.g.
+  `http://garmin-openwa-relay:8090/webhooks/openwa`.
+- OpenWA's SSRF guard rejects webhooks to private hosts. Add the relay's host name to
+  `SSRF_ALLOWED_HOSTS` on the OpenWA container (comma-separated, e.g. `n8n,garmin-openwa-relay`)
+  and restart OpenWA.
+
+### How incoming messages arrive
+
+On start the relay listens on `openwa.webhook.listen` and, with `openwa.webhook.register: true`,
+creates (or updates) a webhook for `openwa.webhook.url` in the chosen session:
+
+- events: `message.received` only;
+- signed with `openwa.webhook.secret`; the relay rejects deliveries whose `X-OpenWA-Signature`
+  does not match;
+- filtered by OpenWA to the mapped chats and the fallback chat, so other chats are never sent
+  to the relay at all;
+- `retryCount: 5`. When the relay's queue is full it answers `503`, and OpenWA retries.
+
+Other webhooks on the session (for example n8n) are left alone. With `register: false`, create
+the webhook yourself in the dashboard with the same URL, secret and event.
+
 ### Finding chat IDs
 
 - **Person:** country code + number, no `+`, then `@c.us` (for example `4791234567@c.us`).
 - **Group:** `<digits>@g.us` or `<digits>-<digits>@g.us`. To find it, post in the group and
-  run the relay with `log.level: debug`: messages from unmapped chats are logged with their
-  `chat` value. You can also use the open-wa API explorer at `http://127.0.0.1:8080/api-docs/`.
+  look it up in the OpenWA dashboard, or `GET /api/sessions/<id>/groups`. Messages from
+  chats that aren't configured never reach the relay, because the webhook is filtered.
 
 The `garmin:` value must match the sender address exactly as Garmin reports it. That is
 an E.164 phone number for Garmin Messenger app users. inReach devices may show up
@@ -100,8 +145,14 @@ the logged `from` value.
 See [config.example.yaml](config.example.yaml). The main sections are:
 
 ```yaml
-garmin:   { phone: "+4712345678", session_dir: "./sessions" }
-openwa:   { url: "http://openwa:8080", api_key: "...", max_media_mb: 5 }
+garmin:   { phone: "+4712345678", session_dir: "./sessions" }   # in Docker: /data/sessions
+openwa:
+  url: "http://openwa:2785"
+  api_key: "..."                 # operator role
+  session: "my-session"          # name or UUID
+  max_media_mb: 5
+  webhook: { listen: ":8090", path: "/webhooks/openwa",
+             url: "http://relay:8090/webhooks/openwa", secret: "...", register: true }
 mappings:
   - { name: "Dad (inReach)", garmin: "+4798765432", whatsapp: "4791234567@c.us" }
 fallback: { whatsapp: "" }          # optional catch-all chat
@@ -118,31 +169,48 @@ alerts:   { whatsapp: "4791234567@c.us", cooldown_minutes: 30 }   # optional
 | `login` | Authenticate with Garmin Messenger by SMS code (one time) |
 | `logout` | Remove the saved Garmin session |
 | `run` | Start the relay (the default) |
-| `status` | Check the config, the Garmin session and open-wa readiness, and list the mappings |
+| `status` | Check the config, the Garmin session, the OpenWA session and webhook, and list the mappings |
 | `test-whatsapp [-to <chatId>]` | Send a test message to every mapped chat |
 | `version` | Print version information |
 
 Every command accepts `-config <path>` (the default is `config.yaml`; in Docker it is `/data/config.yaml`).
 
-## open-wa integration details
+## OpenWA integration details
 
-The relay targets the **open-wa v5 EASY API**:
-
-- Calls are `POST /api/messages/sendText`, `/sendImage`, `/sendPtt` and `/api/media/decrypt`, with a flat
-  JSON body and the `X-API-Key` header. A successful response is `{"success": true, "data": ...}`.
-- Incoming messages arrive on the **SSE stream** `GET /api/events?topics=message.received`. This needs
-  no webhook plugin and no port open on the relay. The relay reconnects with backoff.
-- `GET /health` is used to check readiness.
+- Sending uses `POST /api/sessions/{id}/messages/send-text`, `send-image` and `send-audio`
+  (`ptt: true` for voice notes), with media as base64 and the `X-API-Key` header.
+- Media in incoming messages is inlined in the webhook up to OpenWA's
+  `WEBHOOK_MEDIA_INLINE_MAX_BYTES` (1 MiB by default). Larger files are fetched from
+  `GET /api/sessions/{id}/messages/{chatId}/{messageId}/media`, capped at `max_media_mb`.
+- Quoted replies are matched on the quoted message ID. Baileys sessions use the bare stanza ID;
+  whatsapp-web.js IDs (`true_<chat>_<stanza>`) are reduced to the stanza.
+- The session's readiness comes from `GET /api/sessions/{id}` (`status: ready`).
 
 Limitations:
-- The SSE stream does **not replay** events. WhatsApp messages sent while the relay was
-  disconnected from open-wa are not forwarded. Garmin messages missed during a SignalR
-  outage are not fetched afterwards either (the same as upstream).
-- The image caption is sent as `options.caption`. If open-wa rejects that call, the relay
-  sends the image without a caption, followed by the text as a separate message.
-- The coordinates of a WhatsApp location (`lat`/`lng`) and quoted-message IDs (`quotedStanzaID`,
-  `quotedMsgObj.id`) are read from fields open-wa does not formally document. If quoting
-  doesn't route replies, check a message with `log.level: trace`.
+- WhatsApp messages that OpenWA could not deliver after its retries are not forwarded. Check the
+  dashboard's webhook delivery failures and redrive them.
+- Garmin messages missed during a SignalR outage are not fetched afterwards (the same as upstream).
+
+## Tests
+
+```bash
+go test ./...                                   # unit tests, no network
+```
+
+Live tests run against real services and are behind the `live` build tag. Each one skips
+unless its environment variables are set.
+
+```bash
+# OpenWA: session lookup and readiness, webhook listing (read-only).
+OPENWA_LIVE_URL=http://127.0.0.1:2785 OPENWA_LIVE_API_KEY=... OPENWA_LIVE_SESSION=my-session \
+  go test -tags live -run 'Live(Session|ListWebhooks|Send|Webhook)' -v ./internal/relay/
+#   add OPENWA_LIVE_CHAT=<chatId> to also send a text, an image and a voice note to that chat;
+#   add OPENWA_LIVE_WEBHOOK_LISTEN=:8099 OPENWA_LIVE_WEBHOOK_URL=http://<this host>:8099/ to
+#   register a temporary webhook and wait for you to send a message in the chat.
+
+# Garmin: log in with a saved session (from `login`), read one conversation, connect SignalR.
+GARMIN_LIVE_SESSION_DIR=./relay-data/sessions go test -tags live -run LiveGarmin -v ./internal/relay/
+```
 
 ## Build from source
 

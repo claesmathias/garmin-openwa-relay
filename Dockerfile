@@ -31,4 +31,5 @@ WORKDIR /data
 VOLUME ["/data"]
 
 ENTRYPOINT ["docker-entrypoint.sh"]
+EXPOSE 8090
 CMD ["run", "-config", "/data/config.yaml"]

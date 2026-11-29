@@ -8,140 +8,161 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"strings"
+	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func testOpenWA(t *testing.T, h http.HandlerFunc) *OpenWA {
+const testSessionID = "8f3c2b1a-9d4e-4c7a-8b2f-1e6d5a4c3b2a"
+
+func testOpenWA(t *testing.T, session string, h http.HandlerFunc) *OpenWA {
 	t.Helper()
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	return NewOpenWA(OpenWAConfig{URL: srv.URL, APIKey: "k3y"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	return NewOpenWA(OpenWAConfig{URL: srv.URL, APIKey: "k3y", Session: session}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 }
 
-func TestSendTextRequestShape(t *testing.T) {
-	ow := testOpenWA(t, func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, http.MethodPost, r.Method)
-		assert.Equal(t, "/api/messages/sendText", r.URL.Path)
+func TestSessionResolvedByName(t *testing.T) {
+	var lookups atomic.Int32
+	ow := testOpenWA(t, "business", func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "k3y", r.Header.Get("X-API-Key"))
-		var body map[string]string
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
-		assert.Equal(t, map[string]string{"to": "4712345678@c.us", "content": "hi"}, body)
-		fmt.Fprint(w, `{"success": true, "data": "true_4712345678@c.us_3EB0"}`)
-	})
-	id, err := ow.SendText(context.Background(), "4712345678@c.us", "hi")
-	require.NoError(t, err)
-	assert.Equal(t, "true_4712345678@c.us_3EB0", id)
-}
-
-func TestSendImageUsesDataURLAndCaptionOption(t *testing.T) {
-	ow := testOpenWA(t, func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "/api/messages/sendImage", r.URL.Path)
-		var body struct {
-			To       string            `json:"to"`
-			File     string            `json:"file"`
-			Filename string            `json:"filename"`
-			Options  map[string]string `json:"options"`
+		switch r.URL.Path {
+		case "/api/sessions":
+			lookups.Add(1)
+			assert.Equal(t, "business", r.URL.Query().Get("name"))
+			fmt.Fprintf(w, `[{"id": %q, "name": "business", "status": "ready"}]`, testSessionID)
+		case "/api/sessions/" + testSessionID + "/messages/send-text":
+			fmt.Fprint(w, `{"messageId": "3EB0", "timestamp": 1}`)
+		default:
+			t.Errorf("unexpected %s", r.URL.Path)
 		}
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
-		assert.Equal(t, "data:image/jpeg;base64,AQID", body.File)
-		assert.Equal(t, "pic.jpg", body.Filename)
-		assert.Equal(t, "look", body.Options["caption"])
-		fmt.Fprint(w, `{"success": true, "data": "true_x@c.us_IMG"}`)
 	})
-	_, err := ow.SendImage(context.Background(), "x@c.us", []byte{1, 2, 3}, "image/jpeg", "pic.jpg", "look")
-	require.NoError(t, err)
+	for range 2 {
+		_, err := ow.SendText(context.Background(), "x@c.us", "hi")
+		require.NoError(t, err)
+	}
+	assert.EqualValues(t, 1, lookups.Load(), "session ID is cached")
 }
 
-func TestCallErrorShapes(t *testing.T) {
-	ow := testOpenWA(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		fmt.Fprint(w, `{"error": "API not available until the session is truly ready", "status": 503}`)
+func TestSessionByUUIDSkipsLookup(t *testing.T) {
+	ow := testOpenWA(t, testSessionID, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/api/sessions/"+testSessionID, r.URL.Path)
+		fmt.Fprintf(w, `{"id": %q, "name": "personal", "status": "ready"}`, testSessionID)
 	})
-	_, err := ow.SendText(context.Background(), "x@c.us", "hi")
-	var owErr *OpenWAError
-	require.ErrorAs(t, err, &owErr)
-	assert.Equal(t, 503, owErr.Status)
-	assert.Contains(t, owErr.Msg, "truly ready")
-}
-
-func TestDecryptMedia(t *testing.T) {
-	ow := testOpenWA(t, func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "/api/media/decrypt", r.URL.Path)
-		var body struct {
-			Message map[string]any `json:"message"`
-		}
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
-		assert.Equal(t, "image", body.Message["type"])
-		fmt.Fprint(w, `{"success": true, "data": "data:image/jpeg;base64,/9j/"}`)
-	})
-	data, mime, err := ow.DecryptMedia(context.Background(), json.RawMessage(`{"type":"image","id":"x"}`))
-	require.NoError(t, err)
-	assert.Equal(t, "image/jpeg", mime)
-	assert.Equal(t, []byte{0xff, 0xd8, 0xff}, data)
-}
-
-func TestHealth(t *testing.T) {
-	ow := testOpenWA(t, func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "/health", r.URL.Path)
-		fmt.Fprint(w, `{"connected": true, "session": {"ready": true}}`)
-	})
-	ready, _, err := ow.Health(context.Background())
+	ready, detail, err := ow.Health(context.Background())
 	require.NoError(t, err)
 	assert.True(t, ready)
+	assert.Contains(t, detail, `"personal"`)
 }
 
-func TestSubscribeParsesSSE(t *testing.T) {
-	ow := testOpenWA(t, func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "/api/events", r.URL.Path)
-		assert.Equal(t, "message.received", r.URL.Query().Get("topics"))
-		assert.Equal(t, "k3y", r.Header.Get("X-API-Key"))
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, ": keep-alive\n\n")
-		fmt.Fprint(w, "id: 1\nevent: message.received\n")
-		fmt.Fprint(w, `data: {"id":"1","event":"message.received","sessionId":"s","ts":1,"payload":{"message":{"id":"false_1@c.us_A","type":"chat","body":"hello","from":"1@c.us"}}}`+"\n\n")
-		w.(http.Flusher).Flush()
-		<-r.Context().Done()
+func TestUnknownSessionName(t *testing.T) {
+	ow := testOpenWA(t, "nope", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `[]`) })
+	_, err := ow.SendText(context.Background(), "x@c.us", "hi")
+	assert.ErrorContains(t, err, `no session named "nope"`)
+}
+
+func TestSendRequestShapes(t *testing.T) {
+	bodies := map[string]map[string]any{}
+	ow := testOpenWA(t, testSessionID, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		var body map[string]any
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		bodies[r.URL.Path] = body
+		fmt.Fprint(w, `{"messageId": "ID1", "timestamp": 1}`)
 	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	got := make(chan EventEnvelope, 1)
-	go ow.Subscribe(ctx, []string{"message.received"}, func(e EventEnvelope) {
-		got <- e
-		cancel()
-	})
-
-	select {
-	case e := <-got:
-		assert.Equal(t, "message.received", e.Event)
-		raw, ok := e.Message()
-		require.True(t, ok)
-		m, err := ParseWAMessage(raw)
-		require.NoError(t, err)
-		assert.Equal(t, "hello", m.Text())
-		assert.Equal(t, "1@c.us", m.Chat())
-	case <-time.After(5 * time.Second):
-		t.Fatal("no event received")
-	}
-}
-
-func TestReadSSEMultilineData(t *testing.T) {
-	var got []string
-	_ = readSSE(strings.NewReader("data: a\ndata: b\n\ndata: c\n"), func(_, d string) { got = append(got, d) })
-	assert.Equal(t, []string{"a\nb", "c"}, got)
-}
-
-func TestParseDataURL(t *testing.T) {
-	data, mime, err := parseDataURL("data:audio/ogg; codecs=opus;base64,T2dnUw==")
+	ctx := context.Background()
+	id, err := ow.SendText(ctx, "4712345678@c.us", "hi")
 	require.NoError(t, err)
-	assert.Equal(t, "audio/ogg", mime)
-	assert.Equal(t, "OggS", string(data))
+	assert.Equal(t, "ID1", id)
+	_, err = ow.SendImage(ctx, "4712345678@c.us", []byte{1, 2, 3}, "image/jpeg", "pic.jpg", "look")
+	require.NoError(t, err)
+	_, err = ow.SendVoiceNote(ctx, "4712345678@c.us", []byte("OggS"), "audio/ogg; codecs=opus")
+	require.NoError(t, err)
 
-	_, _, err = parseDataURL("https://example.com/x.jpg")
-	assert.Error(t, err)
+	base := "/api/sessions/" + testSessionID + "/messages/"
+	assert.Equal(t, map[string]any{"chatId": "4712345678@c.us", "text": "hi"}, bodies[base+"send-text"])
+	assert.Equal(t, map[string]any{"chatId": "4712345678@c.us", "base64": "AQID", "mimetype": "image/jpeg",
+		"filename": "pic.jpg", "caption": "look"}, bodies[base+"send-image"])
+	assert.Equal(t, map[string]any{"chatId": "4712345678@c.us", "base64": "T2dnUw==",
+		"mimetype": "audio/ogg; codecs=opus", "ptt": true}, bodies[base+"send-audio"])
+}
+
+func TestErrorShapes(t *testing.T) {
+	ow := testOpenWA(t, testSessionID, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/sessions/"+testSessionID+"/messages/send-text" {
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, `{"statusCode": 429, "message": "Send pacing", "code": "SEND_PACING_LIMITED"}`)
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"statusCode": 400, "message": ["chatId must be a valid chat JID", "text should not be empty"], "error": "Bad Request"}`)
+	})
+	_, err := ow.SendText(context.Background(), "x@c.us", "hi")
+	var e *OpenWAError
+	require.ErrorAs(t, err, &e)
+	assert.Equal(t, 429, e.Status)
+	assert.Equal(t, "SEND_PACING_LIMITED", e.Code)
+
+	_, err = ow.SendImage(context.Background(), "bad", nil, "image/jpeg", "", "")
+	require.ErrorAs(t, err, &e)
+	assert.Equal(t, "chatId must be a valid chat JID; text should not be empty", e.Msg)
+}
+
+func TestDownloadMedia(t *testing.T) {
+	ow := testOpenWA(t, testSessionID, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/api/sessions/"+testSessionID+"/messages/4712345678@c.us/3EB0/media", r.URL.Path)
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Write([]byte{0xff, 0xd8, 0xff, 0xe0})
+	})
+	data, mt, err := ow.DownloadMedia(context.Background(), "4712345678@c.us", "3EB0", 0)
+	require.NoError(t, err)
+	assert.Equal(t, "image/jpeg", mt)
+	assert.Len(t, data, 4)
+
+	_, _, err = ow.DownloadMedia(context.Background(), "4712345678@c.us", "3EB0", 3)
+	assert.ErrorIs(t, err, errMediaTooLarge)
+}
+
+func TestEnsureWebhookCreatesThenUpdates(t *testing.T) {
+	var existing []map[string]any
+	var calls []string
+	ow := testOpenWA(t, testSessionID, func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		base := "/api/sessions/" + testSessionID + "/webhooks"
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == base:
+			json.NewEncoder(w).Encode(existing)
+		case r.Method == http.MethodPost && r.URL.Path == base:
+			var body map[string]any
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			assert.Equal(t, "http://relay:8090/hook", body["url"])
+			assert.Equal(t, []any{"message.received"}, body["events"])
+			assert.Equal(t, "0123456789abcdef", body["secret"])
+			assert.Equal(t, map[string]any{"conditions": []any{map[string]any{
+				"field": "chatId", "operator": "is", "value": []any{"1@c.us", "2@g.us"}}}}, body["filters"])
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, `{"id": "wh-1", "url": "http://relay:8090/hook", "active": true}`)
+			existing = []map[string]any{{"id": "wh-1", "url": "http://relay:8090/hook"}, {"id": "n8n", "url": "http://n8n/x"}}
+		case r.Method == http.MethodPut && r.URL.Path == base+"/wh-1":
+			var body map[string]any
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			assert.Equal(t, true, body["active"])
+			fmt.Fprint(w, `{"id": "wh-1"}`)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+	})
+	ctx := context.Background()
+	id, created, err := ow.EnsureWebhook(ctx, "http://relay:8090/hook", "0123456789abcdef", []string{"1@c.us", "2@g.us"})
+	require.NoError(t, err)
+	assert.Equal(t, "wh-1", id)
+	assert.True(t, created)
+
+	id, created, err = ow.EnsureWebhook(ctx, "http://relay:8090/hook", "0123456789abcdef", []string{"1@c.us", "2@g.us"})
+	require.NoError(t, err)
+	assert.Equal(t, "wh-1", id)
+	assert.False(t, created, "existing webhook with the same URL is updated, others are left alone")
+	assert.Len(t, calls, 4)
 }

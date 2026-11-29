@@ -30,14 +30,36 @@ type GarminConfig struct {
 	SessionDir string `yaml:"session_dir"`
 }
 
-// OpenWAConfig points at an open-wa/wa-automate EASY API server.
+// OpenWAConfig points at an OpenWA gateway (github.com/rmyndharis/OpenWA).
 type OpenWAConfig struct {
-	// URL is the base URL of the EASY API, e.g. "http://127.0.0.1:8080".
+	// URL is the base URL of the gateway, e.g. "http://openwa:2785".
 	URL string `yaml:"url"`
-	// APIKey is sent as the X-API-Key header (the server's --api-key / WA_API_KEY).
+	// APIKey is sent as the X-API-Key header. It needs the operator role to
+	// send messages and register the webhook.
 	APIKey string `yaml:"api_key"`
+	// Session is the OpenWA session to use, by name (as shown in the
+	// dashboard) or by its UUID.
+	Session string `yaml:"session"`
 	// MaxMediaMB is the largest WhatsApp media file forwarded to Garmin. Defaults to 5.
 	MaxMediaMB int `yaml:"max_media_mb"`
+	// Webhook is where OpenWA delivers incoming messages.
+	Webhook WebhookConfig `yaml:"webhook"`
+}
+
+// WebhookConfig configures the relay's webhook receiver.
+type WebhookConfig struct {
+	// Listen is the address the receiver binds, e.g. ":8090".
+	Listen string `yaml:"listen"`
+	// Path is the URL path of the receiver. Defaults to "/webhooks/openwa".
+	Path string `yaml:"path"`
+	// URL is the address OpenWA posts to, e.g. "http://relay:8090/webhooks/openwa".
+	// Its host must be allowed by OpenWA's SSRF_ALLOWED_HOSTS when it is a private address.
+	URL string `yaml:"url"`
+	// Secret is the HMAC-SHA256 signing secret (at least 16 characters).
+	Secret string `yaml:"secret"`
+	// Register makes the relay create or update its webhook in OpenWA at
+	// startup, filtered to the configured chats. Defaults to true.
+	Register bool `yaml:"register"`
 }
 
 // Mapping pairs one Garmin sender with one WhatsApp chat. Traffic flows both
@@ -95,7 +117,11 @@ var chatIDRegexp = regexp.MustCompile(`^(\d+(-\d+)?@(c|g)\.us|\d+@lid)$`)
 func DefaultConfig() Config {
 	return Config{
 		Garmin: GarminConfig{SessionDir: "./sessions"},
-		OpenWA: OpenWAConfig{URL: "http://127.0.0.1:8080", MaxMediaMB: 5},
+		OpenWA: OpenWAConfig{
+			URL:        "http://127.0.0.1:2785",
+			MaxMediaMB: 5,
+			Webhook:    WebhookConfig{Listen: ":8090", Path: "/webhooks/openwa", Register: true},
+		},
 		Forwarding: ForwardingConfig{
 			ForwardText:      true,
 			ForwardMedia:     true,
@@ -130,6 +156,14 @@ func Load(path string) (*Config, error) {
 
 func (c *Config) normalize() {
 	c.OpenWA.URL = strings.TrimRight(strings.TrimSpace(c.OpenWA.URL), "/")
+	c.OpenWA.Session = strings.TrimSpace(c.OpenWA.Session)
+	c.OpenWA.Webhook.URL = strings.TrimSpace(c.OpenWA.Webhook.URL)
+	if c.OpenWA.Webhook.Path == "" {
+		c.OpenWA.Webhook.Path = "/webhooks/openwa"
+	}
+	if !strings.HasPrefix(c.OpenWA.Webhook.Path, "/") {
+		c.OpenWA.Webhook.Path = "/" + c.OpenWA.Webhook.Path
+	}
 	for i := range c.Mappings {
 		c.Mappings[i].Garmin = normalizeGarminAddr(c.Mappings[i].Garmin)
 		c.Mappings[i].WhatsApp = strings.TrimSpace(c.Mappings[i].WhatsApp)
@@ -145,6 +179,16 @@ func (c *Config) Validate() error {
 	}
 	if c.OpenWA.URL == "" {
 		return fmt.Errorf("openwa.url is required")
+	}
+	if c.OpenWA.Session == "" {
+		return fmt.Errorf("openwa.session is required (the session name or ID in OpenWA)")
+	}
+	if wh := c.OpenWA.Webhook; wh.Listen == "" {
+		return fmt.Errorf("openwa.webhook.listen is required")
+	} else if len(wh.Secret) < 16 {
+		return fmt.Errorf("openwa.webhook.secret must be at least 16 characters")
+	} else if wh.Register && wh.URL == "" {
+		return fmt.Errorf("openwa.webhook.url is required when openwa.webhook.register is true")
 	}
 	if len(c.Mappings) == 0 && c.Fallback.WhatsApp == "" {
 		return fmt.Errorf("configure at least one entry in mappings, or fallback.whatsapp")
@@ -211,12 +255,25 @@ garmin:
   session_dir: "./sessions"
 
 openwa:
-  # open-wa/wa-automate EASY API (e.g. the openwa/wa-automate Docker image).
-  url: "http://127.0.0.1:8080"
-  # Same value as the server's WA_API_KEY / --api-key.
-  api_key: "replace-with-a-long-random-key"
+  # OpenWA gateway (github.com/rmyndharis/OpenWA).
+  url: "http://openwa:2785"
+  # An OpenWA API key with the operator role (Dashboard → API keys).
+  api_key: "replace-with-your-openwa-api-key"
+  # The OpenWA session (WhatsApp account) to relay through: its name or UUID.
+  session: "my-session"
   # Largest WhatsApp media file (MB) forwarded to Garmin. Satellite data is expensive.
   max_media_mb: 5
+  webhook:
+    # Where the relay listens for OpenWA's webhook deliveries.
+    listen: ":8090"
+    path: "/webhooks/openwa"
+    # The URL OpenWA posts to. If its host is a private/Docker name, add it to
+    # OpenWA's SSRF_ALLOWED_HOSTS (e.g. SSRF_ALLOWED_HOSTS=relay).
+    url: "http://relay:8090/webhooks/openwa"
+    # HMAC signing secret, 16+ characters (e.g. openssl rand -hex 24).
+    secret: "replace-with-a-long-random-secret"
+    # Create/update the webhook in OpenWA at startup, filtered to the chats below.
+    register: true
 
 # One entry per Garmin sender. Messages flow both ways between the pair.
 #   garmin:   the sender as Garmin reports it (phone for app users, inReach address for devices)
