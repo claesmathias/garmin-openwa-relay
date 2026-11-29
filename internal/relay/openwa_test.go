@@ -114,7 +114,7 @@ func TestDownloadMedia(t *testing.T) {
 	ow := testOpenWA(t, testSessionID, func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "/api/sessions/"+testSessionID+"/messages/4712345678@c.us/3EB0/media", r.URL.Path)
 		w.Header().Set("Content-Type", "image/jpeg")
-		w.Write([]byte{0xff, 0xd8, 0xff, 0xe0})
+		_, _ = w.Write([]byte{0xff, 0xd8, 0xff, 0xe0})
 	})
 	data, mt, err := ow.DownloadMedia(context.Background(), "4712345678@c.us", "3EB0", 0)
 	require.NoError(t, err)
@@ -133,7 +133,7 @@ func TestEnsureWebhookCreatesThenUpdates(t *testing.T) {
 		base := "/api/sessions/" + testSessionID + "/webhooks"
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == base:
-			json.NewEncoder(w).Encode(existing)
+			_ = json.NewEncoder(w).Encode(existing)
 		case r.Method == http.MethodPost && r.URL.Path == base:
 			var body map[string]any
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
