@@ -20,10 +20,36 @@ Each **mapping** pairs one Garmin sender with one WhatsApp chat:
 
 | Direction | What happens |
 |---|---|
-| Garmin → WhatsApp | A message from `mappings[].garmin` is posted in `mappings[].whatsapp`. |
+| Garmin → WhatsApp | A message from `mappings[].garmin` (a phone number or e-mail address) is posted in `mappings[].whatsapp`. |
 | WhatsApp → Garmin | Any message in a mapped chat is sent to that chat's Garmin user. In a group chat it gets a `Name: ` prefix. |
 | Unmapped Garmin sender | The message goes to `fallback.whatsapp` (if set), labelled with the sender. Replies there must **quote** the forwarded message. |
 | Unmapped WhatsApp chat | Ignored silently. Only chats you configure can send to Garmin. |
+
+### Routing by recipient
+
+**Routes** pick the WhatsApp chats by who *else* a Garmin message was sent to. Give the
+relay its own Garmin account, then from the inReach send to the relay's number and to, say,
+`mom@example.com`:
+
+```yaml
+routes:
+  - name: "Mom"
+    garmin: ["mom@example.com", "+4791111111"]       # recipient addresses
+    whatsapp: ["+47 911 11 111", "120363...@g.us"]   # one or more chats or numbers
+```
+
+| Direction | What happens |
+|---|---|
+| Garmin → WhatsApp | The relay reads the message's recipients (its conversation members, minus the sender and the relay). For every route with a matching address, the message is posted in each of the route's chats, labelled with the sender (the sender's mapping name, or its address). A chat shared by several matching routes gets it once. Mom still gets the e-mail from Garmin. |
+| WhatsApp → Garmin | A message in a route chat goes back to the Garmin sender: the sender of the quoted message, or else whoever last wrote into that chat from Garmin (within `reply_window_days`). It is prefixed with the WhatsApp sender's name. |
+| No route matches | E.g. a message sent to the relay only: the mappings and the fallback apply as above. |
+
+Add the relay's number as a recipient of your inReach check-in preset (together with the
+people it is meant for) to get check-ins into WhatsApp. WhatsApp entries may be phone numbers;
+they become `<digits>@c.us`. If someone's replies never arrive, OpenWA may know their chat by a
+`…@lid` ID: use the chat ID OpenWA shows for them instead.
+
+### Shared chats
 
 If several mappings share a WhatsApp chat, messages from Garmin are labelled with
 each sender's name, and replies must quote a message so the relay knows who they
@@ -44,6 +70,7 @@ in a group that number belongs to. Which OpenWA session is used is set by
 | Photo | AVIF → JPEG, sent with the text as its caption | JPEG/PNG/… → AVIF (max 1920 px) |
 | Voice | Ogg Opus → voice note | voice note / audio → Ogg Opus, 16 kbps mono, **cut at 30 s** |
 | Location | 📍 coordinates, altitude and a Google Maps link. MapShare/LiveTrack links too. | 📍 coordinates as text |
+| Satellite | Messages sent over satellite (not over the internet) start with 🛰️ (`forwarding.mark_satellite`) | — |
 | Video, documents, stickers | — | The caption is relayed if there is one, and the chat gets a "not supported" notice |
 | Reactions | skipped | skipped |
 
@@ -72,8 +99,9 @@ curl -fsSLo docker-compose.yml \
   https://raw.githubusercontent.com/claesmathias/garmin-openwa-relay/main/docker-compose.example.yml
 
 # 1. Start OpenWA and open the dashboard at http://127.0.0.1:2785. On its first start
-#    OpenWA logs an API key (docker compose logs openwa). Create a session there and pair
-#    it with the relay's WhatsApp number. You can create a separate key with the operator role.
+#    OpenWA creates an admin API key and saves it in openwa-data/.api-key: log in with it.
+#    Create a session and pair it with the relay's WhatsApp number, and create an API key
+#    with the operator role for the relay.
 docker compose up -d openwa
 
 # 2. Configure the relay.
@@ -117,6 +145,40 @@ To update: `docker compose pull && docker compose up -d`.
 Docker Compose does not restart unhealthy containers by itself. The status is there for
 `docker compose ps`, monitoring, or a tool such as autoheal.
 
+### Admin page
+
+An optional web page shows and manages the running relay:
+
+- **Status:** the Garmin connection, the OpenWA session and webhook, messages relayed in each
+  direction, the configured chats (with a *Send test* button each) and recent warnings and errors.
+- **Config:** a form for every setting. Saving checks the config the same way `run` does and
+  writes `config.yaml` in place, keeping its comments. Secrets are never shown; leave them
+  blank to keep them. *Restart relay* applies the change without restarting the container.
+- **Garmin login:** request the SMS code and enter it in the browser instead of running `login`.
+- **Logs:** the latest 300 records at info level and above.
+
+It is off unless `admin.listen` is set. With the page on, the relay keeps running when the
+Garmin session is missing or the config is invalid, so both can be fixed from the page.
+
+```yaml
+admin:
+  listen: ":8091"                  # in Docker; "127.0.0.1:8091" on a host
+  password: "a-long-password"      # HTTP basic auth, any user name; required unless loopback
+```
+
+In Docker Compose, publish it on the host's loopback only and open http://127.0.0.1:8091:
+
+```yaml
+  relay:
+    ports:
+      - "127.0.0.1:8091:8091"
+```
+
+Without a password the page answers only to `localhost`/`127.0.0.1` host names. Changes to
+`admin` and `log` take effect when the process restarts (`docker compose restart relay`).
+The *Garmin login* tab logs in `garmin.phone` only; to use another account, change
+`garmin.phone` first.
+
 ### Using an existing OpenWA
 
 If OpenWA already runs elsewhere (another compose project), drop the `openwa` service:
@@ -125,9 +187,40 @@ If OpenWA already runs elsewhere (another compose project), drop the `openwa` se
   (e.g. `http://openwa:2785`).
 - Set `openwa.webhook.url` to an address *OpenWA* can reach the relay on, e.g.
   `http://garmin-openwa-relay:8090/webhooks/openwa`.
-- OpenWA's SSRF guard rejects webhooks to private hosts. Add the relay's host name to
-  `SSRF_ALLOWED_HOSTS` on the OpenWA container (comma-separated, e.g. `n8n,garmin-openwa-relay`)
-  and restart OpenWA.
+- OpenWA's SSRF guard rejects webhooks to private hosts ("Destination address is not
+  allowed"). Add the relay's host name or IP address to `SSRF_ALLOWED_HOSTS` on the OpenWA
+  container (comma-separated, no scheme or port, e.g. `n8n,garmin-openwa-relay`) and restart
+  OpenWA.
+
+### OpenWA behind a proxy or on another host
+
+The relay talks to OpenWA, and OpenWA must be able to reach the relay's webhook, so both
+directions need a working address.
+
+- **Headers to OpenWA:** `openwa.headers` adds HTTP headers to every request the relay makes,
+  for a proxy in front of OpenWA. For [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/identity/service-tokens/),
+  create a service token, allow it with a *Service Auth* policy on the application, and add
+  it as two headers:
+
+  ```yaml
+  openwa:
+    url: "https://openwa.example.com"
+    headers:
+      - { name: "CF-Access-Client-Id", value: "....access" }
+      - { name: "CF-Access-Client-Secret", value: "..." }
+  ```
+
+  Without it the relay gets the proxy's login page and reports `got text/html … instead of
+  JSON`. The relay drops these headers and the API key if a redirect leads to another host.
+- **Headers to the relay:** `openwa.webhook.headers` are sent by OpenWA with each delivery,
+  for a proxy in front of the relay. The relay sets them when it registers the webhook.
+- **The webhook address:** `openwa.webhook.url` must be reachable *from OpenWA*. A Docker
+  name such as `relay` only works on the same Docker network. Otherwise publish the
+  webhook port (or a tunnel) and use that address; a private IP also has to be in OpenWA's
+  `SSRF_ALLOWED_HOSTS`.
+
+On the admin page both header lists are under *Config*, with common header names to pick
+from. Their values are never shown again after saving.
 
 ### How incoming messages arrive
 
@@ -137,8 +230,9 @@ creates (or updates) a webhook for `openwa.webhook.url` in the chosen session:
 - events: `message.received` only;
 - signed with `openwa.webhook.secret`; the relay rejects deliveries whose `X-OpenWA-Signature`
   does not match;
-- filtered by OpenWA to the mapped chats and the fallback chat, so other chats are never sent
-  to the relay at all;
+- filtered by OpenWA to the mapped chats, the route chats and the fallback chat, so other chats
+  are never sent to the relay at all;
+- with the headers in `openwa.webhook.headers`, if any;
 - `retryCount: 5`. When the relay's queue is full it answers `503`, and OpenWA retries.
 
 Other webhooks on the session (for example n8n) are left alone. With `register: false`, create
@@ -167,14 +261,20 @@ openwa:
   api_key: "..."                 # operator role
   session: "my-session"          # name or UUID
   max_media_mb: 5
+  headers: []                    # optional, sent on every request to OpenWA
   webhook: { listen: ":8090", path: "/webhooks/openwa",
-             url: "http://relay:8090/webhooks/openwa", secret: "...", register: true }
+             url: "http://relay:8090/webhooks/openwa", secret: "...", register: true,
+             headers: [] }       # optional, sent by OpenWA with each delivery
 mappings:
   - { name: "Dad (inReach)", garmin: "+4798765432", whatsapp: "4791234567@c.us" }
+routes:                             # optional, see "Routing by recipient"
+  - { name: "Mom", garmin: ["mom@example.com"], whatsapp: ["4791111111@c.us"] }
 fallback: { whatsapp: "" }          # optional catch-all chat
 forwarding: { forward_text: true, forward_media: true, forward_location: true,
-              reply_window_days: 7, prefix_sender_name: true }
+              reply_window_days: 7, prefix_sender_name: true, mark_satellite: true }
 alerts:   { whatsapp: "4791234567@c.us", cooldown_minutes: 30 }   # optional
+log:      { level: "info", pretty: false }
+admin:    { listen: "127.0.0.1:8091", password: "" }                # optional web page
 ```
 
 ## Commands
@@ -225,9 +325,24 @@ OPENWA_LIVE_URL=http://127.0.0.1:2785 OPENWA_LIVE_API_KEY=... OPENWA_LIVE_SESSIO
 #   add OPENWA_LIVE_WEBHOOK_LISTEN=:8099 OPENWA_LIVE_WEBHOOK_URL=http://<this host>:8099/ to
 #   register a temporary webhook and wait for you to send a message in the chat.
 
-# Garmin: log in with a saved session (from `login`), read one conversation, connect SignalR.
-GARMIN_LIVE_SESSION_DIR=./relay-data/sessions go test -tags live -run LiveGarmin -v ./internal/relay/
+# Garmin: log in with a saved session (from `login`), connect SignalR, and list the messages
+# in conversations updated within GARMIN_LIVE_SINCE (default 168h). Sends and marks nothing.
+GARMIN_LIVE_SESSION_DIR=./relay-data/sessions GARMIN_LIVE_PHONE=+4791234567 \
+  go test -tags live -run LiveGarmin -v ./internal/relay/
+#   GARMIN_LIVE_PHONE (your garmin.phone) splits received from sent messages;
+#   GARMIN_LIVE_LIMIT sets messages per conversation (default 20);
+#   GARMIN_LIVE_LISTEN=3m also waits on SignalR and prints messages as they arrive;
+#   GARMIN_LIVE_DEBUG=1 logs the raw HTTP requests and responses;
+#   GARMIN_LIVE_RAW=1 prints every message and member as JSON.
+#   The listen test also checks pushed events for fields the models do not decode.
+
+# Garmin API schema: fetches every read-only endpoint as raw JSON and fails on fields
+# (or types) the models do not decode, so API changes are noticed.
+GARMIN_LIVE_SESSION_DIR=./relay-data/sessions go test -tags live -run LiveSchema -v ./internal/hermes/
 ```
+
+Or in Docker, without a local Go: `scripts/live-test.sh garmin` (login and recent messages)
+and `scripts/live-test.sh garmin-listen 3m` (wait for new messages).
 
 ## Build from source
 
@@ -237,6 +352,10 @@ Requires Go 1.27+. ffmpeg with an AV1 encoder (`libaom-av1` or `libsvtav1`) is n
 go build -o garmin-openwa-relay ./cmd/garmin-openwa-relay
 go test ./...
 ```
+
+## Changes
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

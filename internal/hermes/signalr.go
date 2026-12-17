@@ -43,6 +43,7 @@ type HermesSignalR struct {
 	onOpen     func()
 	onClose    func()
 	onError    func(error)
+	onRaw      func(method string, raw json.RawMessage)
 
 	mu      sync.Mutex
 	stopped bool
@@ -63,16 +64,30 @@ func NewHermesSignalR(auth *HermesAuth, opts ...HermesSignalROption) *HermesSign
 
 // Handler registration
 
-func (sr *HermesSignalR) OnMessage(handler func(MessageModel))                      { sr.onMessage = handler }
-func (sr *HermesSignalR) OnStatusUpdate(handler func(MessageStatusUpdate))           { sr.onStatusUpdate = handler }
-func (sr *HermesSignalR) OnMuteUpdate(handler func(ConversationMuteStatusUpdate))    { sr.onMuteUpdate = handler }
-func (sr *HermesSignalR) OnBlockUpdate(handler func(UserBlockStatusUpdate))          { sr.onBlockUpdate = handler }
-func (sr *HermesSignalR) OnNotification(handler func(ServerNotification))            { sr.onNotification = handler }
-func (sr *HermesSignalR) OnNonconversationalMessage(handler func(string))            { sr.onNonconversationalMessage = handler }
-func (sr *HermesSignalR) OnReaction(handler func(MessageModel))                      { sr.onReaction = handler }
-func (sr *HermesSignalR) OnOpen(handler func())                                      { sr.onOpen = handler }
-func (sr *HermesSignalR) OnClose(handler func())                                     { sr.onClose = handler }
-func (sr *HermesSignalR) OnError(handler func(error))                                { sr.onError = handler }
+func (sr *HermesSignalR) OnMessage(handler func(MessageModel)) { sr.onMessage = handler }
+func (sr *HermesSignalR) OnStatusUpdate(handler func(MessageStatusUpdate)) {
+	sr.onStatusUpdate = handler
+}
+func (sr *HermesSignalR) OnMuteUpdate(handler func(ConversationMuteStatusUpdate)) {
+	sr.onMuteUpdate = handler
+}
+func (sr *HermesSignalR) OnBlockUpdate(handler func(UserBlockStatusUpdate)) {
+	sr.onBlockUpdate = handler
+}
+func (sr *HermesSignalR) OnNotification(handler func(ServerNotification)) {
+	sr.onNotification = handler
+}
+func (sr *HermesSignalR) OnNonconversationalMessage(handler func(string)) {
+	sr.onNonconversationalMessage = handler
+}
+func (sr *HermesSignalR) OnReaction(handler func(MessageModel)) { sr.onReaction = handler }
+func (sr *HermesSignalR) OnOpen(handler func())                 { sr.onOpen = handler }
+func (sr *HermesSignalR) OnClose(handler func())                { sr.onClose = handler }
+func (sr *HermesSignalR) OnError(handler func(error))           { sr.onError = handler }
+
+// OnRaw is called with every server-to-client invocation before it is parsed.
+// It is meant for diagnostics, e.g. checking payloads for unknown fields.
+func (sr *HermesSignalR) OnRaw(handler func(method string, raw json.RawMessage)) { sr.onRaw = handler }
 
 // Start builds and starts the SignalR connection. It blocks until ctx is
 // cancelled or the connection is permanently lost, ensuring the caller stays
@@ -287,7 +302,14 @@ type hermesReceiver struct {
 	sr *HermesSignalR
 }
 
+func (r *hermesReceiver) raw(method string, raw json.RawMessage) {
+	if r.sr.onRaw != nil {
+		r.sr.onRaw(method, raw)
+	}
+}
+
 func (r *hermesReceiver) ReceiveMessage(raw json.RawMessage) {
+	r.raw("ReceiveMessage", raw)
 	r.sr.logger.Log(context.TODO(), LevelTrace, "ReceiveMessage raw", "json", truncate(string(raw), 10000))
 	var msg MessageModel
 	if err := json.Unmarshal(raw, &msg); err != nil {
@@ -301,6 +323,7 @@ func (r *hermesReceiver) ReceiveMessage(raw json.RawMessage) {
 }
 
 func (r *hermesReceiver) ReceiveMessageUpdate(raw json.RawMessage) {
+	r.raw("ReceiveMessageUpdate", raw)
 	r.sr.logger.Log(context.TODO(), LevelTrace, "ReceiveMessageUpdate raw", "json", truncate(string(raw), 10000))
 	var update MessageStatusUpdate
 	if err := json.Unmarshal(raw, &update); err != nil {
@@ -314,6 +337,7 @@ func (r *hermesReceiver) ReceiveMessageUpdate(raw json.RawMessage) {
 }
 
 func (r *hermesReceiver) ReceiveConversationMuteStatusUpdate(raw json.RawMessage) {
+	r.raw("ReceiveConversationMuteStatusUpdate", raw)
 	r.sr.logger.Log(context.TODO(), LevelTrace, "ReceiveConversationMuteStatusUpdate raw", "json", truncate(string(raw), 10000))
 	var update ConversationMuteStatusUpdate
 	if err := json.Unmarshal(raw, &update); err != nil {
@@ -326,6 +350,7 @@ func (r *hermesReceiver) ReceiveConversationMuteStatusUpdate(raw json.RawMessage
 }
 
 func (r *hermesReceiver) ReceiveUserBlockStatusUpdate(raw json.RawMessage) {
+	r.raw("ReceiveUserBlockStatusUpdate", raw)
 	r.sr.logger.Log(context.TODO(), LevelTrace, "ReceiveUserBlockStatusUpdate raw", "json", truncate(string(raw), 10000))
 	var update UserBlockStatusUpdate
 	if err := json.Unmarshal(raw, &update); err != nil {
@@ -338,6 +363,7 @@ func (r *hermesReceiver) ReceiveUserBlockStatusUpdate(raw json.RawMessage) {
 }
 
 func (r *hermesReceiver) ReceiveServerNotification(raw json.RawMessage) {
+	r.raw("ReceiveServerNotification", raw)
 	r.sr.logger.Log(context.TODO(), LevelTrace, "ReceiveServerNotification raw", "json", truncate(string(raw), 10000))
 	var notif ServerNotification
 	if err := json.Unmarshal(raw, &notif); err != nil {
@@ -355,6 +381,7 @@ func (r *hermesReceiver) ReceiveServerNotification(raw json.RawMessage) {
 // to) the regular ReceiveMessage handler. The payload uses the same MessageModel
 // shape but with messageType="Reaction" and parentMessageId set.
 func (r *hermesReceiver) ReceiveReaction(raw json.RawMessage) {
+	r.raw("ReceiveReaction", raw)
 	r.sr.logger.Log(context.TODO(), LevelTrace, "ReceiveReaction raw", "json", truncate(string(raw), 10000))
 	var msg MessageModel
 	if err := json.Unmarshal(raw, &msg); err != nil {
@@ -374,6 +401,7 @@ func (r *hermesReceiver) ReceiveReaction(raw json.RawMessage) {
 }
 
 func (r *hermesReceiver) ReceiveNonconversationalMessage(raw json.RawMessage) {
+	r.raw("ReceiveNonconversationalMessage", raw)
 	var imei string
 	// The raw value might be a string or a number (IMEI)
 	if err := json.Unmarshal(raw, &imei); err != nil {

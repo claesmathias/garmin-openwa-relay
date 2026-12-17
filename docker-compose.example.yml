@@ -47,5 +47,8 @@ services:
     # config.yaml: openwa.url = http://openwa:2785,
     #              openwa.webhook.url = http://relay:8090/webhooks/openwa
     # No port needs publishing: OpenWA reaches the relay over the compose network.
+    # For the admin page (admin.listen ":8091" plus admin.password), publish it on loopback:
+    # ports:
+    #   - "127.0.0.1:8091:8091"
     volumes:
       - ./relay-data:/data

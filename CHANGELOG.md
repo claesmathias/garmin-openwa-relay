@@ -1,0 +1,75 @@
+# Changelog
+
+All notable changes to this project. Versions follow [semantic versioning](https://semver.org/).
+
+## [0.4.0] - 2026-12-17
+
+### Added
+
+- **Admin page** (`admin.listen`, optional): a web page to see the Garmin connection, the
+  OpenWA session and webhook, and the messages relayed in each direction, with a test send
+  per chat. Also on the page:
+  - edit every setting, written back to `config.yaml` with its comments kept;
+  - restart the relay without restarting the container;
+  - log in to Garmin by SMS code;
+  - read recent logs.
+
+  Secrets are never sent to the browser. HTTP basic auth (`admin.password`) is required unless
+  the page listens on loopback. With the page on, the relay keeps running when the config is
+  invalid or the Garmin session is missing, so both can be fixed from the page.
+- **Routing by recipient** (`routes`): a Garmin message sent to the relay and to one of a route's
+  addresses is posted in each of the route's WhatsApp chats. Replies there go back to the last
+  Garmin sender.
+- **Custom HTTP headers:**
+  - `openwa.headers` are sent on every request to OpenWA, e.g. a Cloudflare Access service token
+    (`CF-Access-Client-Id`, `CF-Access-Client-Secret`) or a token for another proxy.
+  - `openwa.webhook.headers` are sent by OpenWA with each webhook delivery. The relay sets them
+    when it registers the webhook.
+- Senders that Garmin reports by user ID are resolved to their address through the conversation
+  members, and mappings match either form.
+- Garmin messages record whether they were sent over satellite or the internet (`sentVia`),
+  and IMEIs decode whether Hermes sends them as strings or numbers.
+- Live schema test (`-tags live -run LiveSchema ./internal/hermes/`): fetches every read-only
+  Garmin endpoint and fails on fields the models do not decode.
+
+### Changed
+
+- When OpenWA answers with a web page instead of JSON, the error now says so. It names
+  Cloudflare Access when that is what redirected the relay, instead of reporting
+  "invalid character '<'".
+- Redirects to another host no longer carry the OpenWA API key or the custom headers.
+- `log.level` is read case-insensitively.
+
+## [0.3.0] - 2026-11-29
+
+### Added
+
+- Health checks: the relay serves `GET /healthz` on the webhook listener, the image has a
+  `HEALTHCHECK` (`garmin-openwa-relay healthcheck`), and the compose file waits for OpenWA to be
+  healthy before starting the relay.
+
+## [0.2.0] - 2026-11-29
+
+First release of the WhatsApp relay, forked from
+[palchrb/garmin-messenger-relay](https://github.com/palchrb/garmin-messenger-relay).
+
+### Added
+
+- Relay between Garmin Messenger and WhatsApp through an [OpenWA](https://github.com/rmyndharis/OpenWA)
+  gateway: text, photos, voice notes and locations, both ways. The e-mail side of upstream is
+  replaced.
+- Incoming WhatsApp messages arrive by a signed OpenWA webhook that the relay registers itself,
+  filtered to the configured chats.
+- Mappings (one Garmin sender ↔ one WhatsApp chat), a fallback chat, and alerts for an expired
+  session or a lost Garmin connection.
+- Commands: `init`, `login`, `logout`, `run`, `status`, `test-whatsapp`, `version`.
+- Multi-arch Docker image on GHCR and standalone binaries for each release.
+
+## Earlier versions
+
+`v0.1.x` are releases of the upstream e-mail relay; see
+[palchrb/garmin-messenger-relay](https://github.com/palchrb/garmin-messenger-relay).
+
+[0.4.0]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/claesmathias/garmin-openwa-relay/releases/tag/v0.2.0

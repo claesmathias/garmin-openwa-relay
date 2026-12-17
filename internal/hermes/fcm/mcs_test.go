@@ -263,7 +263,6 @@ func TestMCS_DataMessageStanza(t *testing.T) {
 	cancel()
 }
 
-
 func TestMCS_Close(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()

@@ -27,9 +27,21 @@ openwa:
     secret: "replace-with-a-long-random-secret"
     # Create/update the webhook in OpenWA at startup, filtered to the chats below.
     register: true
+    # Optional: extra HTTP headers OpenWA sends with each delivery, e.g. when
+    # the relay is behind an auth proxy.
+    # headers:
+    #   - name: "CF-Access-Client-Id"
+    #     value: "..."
+  # Optional: extra HTTP headers sent with every request to the gateway, e.g. a
+  # Cloudflare Access service token when the gateway is published behind it.
+  # headers:
+  #   - name: "CF-Access-Client-Id"
+  #     value: "xxxxxxxx.access"
+  #   - name: "CF-Access-Client-Secret"
+  #     value: "..."
 
 # One entry per Garmin sender. Messages flow both ways between the pair.
-#   garmin:   the sender as Garmin reports it (phone for app users, inReach address for devices)
+#   garmin:   the sender's address: a phone number (E.164) or an e-mail address
 #   whatsapp: chat ID — "<country code + number>@c.us" for a person, "<id>@g.us" for a group
 # Only chats listed here (and the fallback) can send to Garmin.
 mappings:
@@ -39,6 +51,23 @@ mappings:
   # - name: "Expedition"
   #   garmin: "+4711112222"
   #   whatsapp: "120363012345678901@g.us"
+
+# Optional: route by recipient. Send from the inReach to the relay's number AND to one of
+# the garmin addresses below, and the relay posts the message in every whatsapp chat of
+# that route, labelled with the sender. Replies in those chats go back to the sender
+# (the quoted message's sender, or else whoever last wrote into the chat from Garmin).
+# The other recipient still gets the message from Garmin as usual (e-mail, SMS, app).
+# A message that matches no route falls back to the mappings and fallback below.
+#   garmin:   recipient addresses, phone numbers (E.164) or e-mail addresses
+#   whatsapp: chat IDs, or phone numbers (turned into "<digits>@c.us")
+# A chat can belong to routes or to a mapping/fallback, not both.
+routes: []
+#  - name: "Mom"
+#    garmin: ["mom@example.com", "+4791111111"]
+#    whatsapp: ["+47 911 11 111"]
+#  - name: "Family"
+#    garmin: ["family@example.com"]
+#    whatsapp: ["120363012345678901@g.us", "4792222222@c.us"]
 
 # Optional catch-all chat for Garmin senders without a mapping. Replies there
 # must quote (reply to) the forwarded message so the relay knows where to send them.
@@ -53,6 +82,8 @@ forwarding:
   reply_window_days: 7
   # Prefix group-chat messages sent to Garmin with the WhatsApp sender's name.
   prefix_sender_name: true
+  # Start messages that were sent over satellite (not over the internet) with 🛰️.
+  mark_satellite: true
 
 log:
   # level: trace | debug | info | warn | error
@@ -63,3 +94,11 @@ log:
 # alerts:
 #   whatsapp: "4791234567@c.us"
 #   cooldown_minutes: 30
+
+# Optional: web admin page with connection status, config editor, Garmin login
+# and test messages. Off while listen is empty. In Docker use ":8091" and publish
+# it on the host's loopback only (ports: "127.0.0.1:8091:8091").
+# admin:
+#   listen: "127.0.0.1:8091"
+#   # HTTP basic auth password (any user name); required unless listen is loopback.
+#   password: "replace-with-a-long-password"

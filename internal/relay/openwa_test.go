@@ -142,6 +142,7 @@ func TestEnsureWebhookCreatesThenUpdates(t *testing.T) {
 			assert.Equal(t, "0123456789abcdef", body["secret"])
 			assert.Equal(t, map[string]any{"conditions": []any{map[string]any{
 				"field": "chatId", "operator": "is", "value": []any{"1@c.us", "2@g.us"}}}}, body["filters"])
+			assert.Equal(t, map[string]any{"CF-Access-Client-Id": "x.access"}, body["headers"])
 			w.WriteHeader(http.StatusCreated)
 			fmt.Fprint(w, `{"id": "wh-1", "url": "http://relay:8090/hook", "active": true}`)
 			existing = []map[string]any{{"id": "wh-1", "url": "http://relay:8090/hook"}, {"id": "n8n", "url": "http://n8n/x"}}
@@ -149,20 +150,55 @@ func TestEnsureWebhookCreatesThenUpdates(t *testing.T) {
 			var body map[string]any
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
 			assert.Equal(t, true, body["active"])
+			assert.Equal(t, map[string]any{}, body["headers"], "removed headers are cleared in OpenWA")
 			fmt.Fprint(w, `{"id": "wh-1"}`)
 		default:
 			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 		}
 	})
 	ctx := context.Background()
-	id, created, err := ow.EnsureWebhook(ctx, "http://relay:8090/hook", "0123456789abcdef", []string{"1@c.us", "2@g.us"})
+	id, created, err := ow.EnsureWebhook(ctx, "http://relay:8090/hook", "0123456789abcdef", []string{"1@c.us", "2@g.us"},
+		[]Header{{Name: "CF-Access-Client-Id", Value: "x.access"}})
 	require.NoError(t, err)
 	assert.Equal(t, "wh-1", id)
 	assert.True(t, created)
 
-	id, created, err = ow.EnsureWebhook(ctx, "http://relay:8090/hook", "0123456789abcdef", []string{"1@c.us", "2@g.us"})
+	id, created, err = ow.EnsureWebhook(ctx, "http://relay:8090/hook", "0123456789abcdef", []string{"1@c.us", "2@g.us"}, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "wh-1", id)
 	assert.False(t, created, "existing webhook with the same URL is updated, others are left alone")
 	assert.Len(t, calls, 4)
+}
+
+func TestOpenWAHTMLAnswerExplained(t *testing.T) {
+	c := testOpenWA(t, "business", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+		_, err := io.WriteString(w, "<html><body>login</body></html>")
+		assert.NoError(t, err)
+	})
+	_, err := c.SessionID(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "got text/html")
+	assert.Contains(t, err.Error(), "check openwa.url")
+	assert.NotContains(t, err.Error(), "invalid character")
+}
+
+func TestOpenWASendsAccessTokenAndHeaders(t *testing.T) {
+	var id, secret, extra string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id, secret = r.Header.Get("CF-Access-Client-Id"), r.Header.Get("CF-Access-Client-Secret")
+		extra = r.Header.Get("X-Proxy-Token")
+		w.Header().Set("Content-Type", "application/json")
+		_, err := io.WriteString(w, `{"id":"`+testSessionID+`","name":"business","status":"ready"}`)
+		assert.NoError(t, err)
+	}))
+	t.Cleanup(srv.Close)
+	c := NewOpenWA(OpenWAConfig{URL: srv.URL, APIKey: "k", Session: testSessionID,
+		Headers: []Header{{Name: "CF-Access-Client-Id", Value: "abc.access"},
+			{Name: "CF-Access-Client-Secret", Value: "shh"}, {Name: "X-Proxy-Token", Value: "tok"}}}, slog.Default())
+	_, err := c.GetSession(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "abc.access", id)
+	assert.Equal(t, "shh", secret)
+	assert.Equal(t, "tok", extra)
 }

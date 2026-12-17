@@ -29,6 +29,7 @@ type OpenWA struct {
 	baseURL string
 	apiKey  string
 	session string // name or UUID as configured
+	headers []Header
 	http    *http.Client
 	log     *slog.Logger
 
@@ -42,7 +43,8 @@ func NewOpenWA(cfg OpenWAConfig, log *slog.Logger) *OpenWA {
 		baseURL: strings.TrimRight(cfg.URL, "/"),
 		apiKey:  cfg.APIKey,
 		session: cfg.Session,
-		http:    &http.Client{Timeout: 120 * time.Second},
+		headers: cfg.Headers,
+		http:    &http.Client{Timeout: 120 * time.Second, CheckRedirect: keepCredentialsOnHost},
 		log:     log,
 	}
 }
@@ -91,6 +93,9 @@ func (c *OpenWA) do(ctx context.Context, method, path string, body, out any) err
 	}
 	if out != nil && len(raw) > 0 {
 		if err := json.Unmarshal(raw, out); err != nil {
+			if hint := notJSONHint(resp); hint != "" {
+				return fmt.Errorf("OpenWA %s %s: %s", method, path, hint)
+			}
 			return fmt.Errorf("OpenWA %s %s: decoding response: %w", method, path, err)
 		}
 	}
@@ -109,11 +114,60 @@ func (c *OpenWA) request(ctx context.Context, method, path string, body io.Reade
 	if c.apiKey != "" {
 		req.Header.Set("X-API-Key", c.apiKey)
 	}
+	for _, h := range c.headers {
+		req.Header.Set(h.Name, h.Value)
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("OpenWA %s %s: %w", method, path, err)
 	}
 	return resp, nil
+}
+
+// keepCredentialsOnHost follows redirects, but drops the API key and the
+// configured headers (often tokens) when one leads to another host: Go itself
+// only drops Authorization and Cookie.
+func keepCredentialsOnHost(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if req.URL.Host != via[0].URL.Host {
+		for name := range via[0].Header {
+			if name != "Accept" && name != "Content-Type" {
+				req.Header.Del(name)
+			}
+		}
+	}
+	return nil
+}
+
+func headerMap(hs []Header) map[string]string {
+	m := make(map[string]string, len(hs))
+	for _, h := range hs {
+		m[h.Name] = h.Value
+	}
+	return m
+}
+
+// notJSONHint explains a 2xx answer that is a web page rather than the API:
+// typically a login page in front of the gateway (Cloudflare Access, an auth
+// proxy) or a URL that points at the dashboard instead of the API.
+func notJSONHint(resp *http.Response) string {
+	ct, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if ct == "" || strings.Contains(ct, "json") {
+		return ""
+	}
+	where := ""
+	if resp.Request != nil && resp.Request.URL != nil {
+		where = " from " + resp.Request.URL.Host
+	}
+	hint := fmt.Sprintf("got %s%s instead of JSON; check openwa.url points at the OpenWA API", ct, where)
+	if resp.Request != nil && strings.HasSuffix(resp.Request.URL.Host, ".cloudflareaccess.com") {
+		hint += " (the gateway is behind Cloudflare Access, which redirected the relay to its login page: add a service token's CF-Access-Client-Id and CF-Access-Client-Secret to openwa.headers)"
+	} else if ct == "text/html" {
+		hint += " and is not behind a login page"
+	}
+	return hint
 }
 
 // errorFromBody parses a NestJS error body; message may be a string or an
@@ -331,7 +385,7 @@ func (c *OpenWA) ListWebhooks(ctx context.Context) ([]Webhook, error) {
 // same URL, so that OpenWA posts message.received events for chats (all chats
 // when empty) to hookURL, signed with secret. It returns the webhook ID and
 // whether it was newly created.
-func (c *OpenWA) EnsureWebhook(ctx context.Context, hookURL, secret string, chats []string) (id string, created bool, err error) {
+func (c *OpenWA) EnsureWebhook(ctx context.Context, hookURL, secret string, chats []string, headers []Header) (id string, created bool, err error) {
 	existing, err := c.ListWebhooks(ctx)
 	if err != nil {
 		return "", false, err
@@ -343,6 +397,9 @@ func (c *OpenWA) EnsureWebhook(ctx context.Context, hookURL, secret string, chat
 		"retryCount": 5,
 		"filters":    chatFilter(chats),
 	}
+	if len(headers) > 0 {
+		body["headers"] = headerMap(headers)
+	}
 	for _, w := range existing {
 		if w.URL != hookURL {
 			continue
@@ -352,7 +409,20 @@ func (c *OpenWA) EnsureWebhook(ctx context.Context, hookURL, secret string, chat
 		if err != nil {
 			return "", false, err
 		}
-		if err := c.do(ctx, http.MethodPut, p, body, nil); err != nil {
+		// An update replaces the stored headers, so send an empty map too:
+		// removing them from the config removes them in OpenWA. A gateway
+		// without webhook headers refuses the field; retry without it then.
+		if len(headers) == 0 {
+			body["headers"] = map[string]string{}
+		}
+		err = c.do(ctx, http.MethodPut, p, body, nil)
+		var oe *OpenWAError
+		if err != nil && len(headers) == 0 && errors.As(err, &oe) && oe.Status == http.StatusBadRequest &&
+			strings.Contains(oe.Msg, "headers") {
+			delete(body, "headers")
+			err = c.do(ctx, http.MethodPut, p, body, nil)
+		}
+		if err != nil {
 			return "", false, err
 		}
 		return w.ID, false, nil

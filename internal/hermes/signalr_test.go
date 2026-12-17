@@ -158,3 +158,13 @@ func TestSlogAdapter(t *testing.T) {
 		_ = adapter.Log()
 	})
 }
+
+func TestReceiver_OnRawSeesEveryInvocation(t *testing.T) {
+	sr := NewHermesSignalR(NewHermesAuth())
+	var methods []string
+	sr.OnRaw(func(method string, raw json.RawMessage) { methods = append(methods, method) })
+	r := &hermesReceiver{sr: sr}
+	r.ReceiveMessage(json.RawMessage(`{"messageId":"08df0000-0000-0000-6045-bd7c74030000","sentVia":"Internet"}`))
+	r.ReceiveNonconversationalMessage(json.RawMessage(`"300000000000001"`))
+	assert.Equal(t, []string{"ReceiveMessage", "ReceiveNonconversationalMessage"}, methods)
+}

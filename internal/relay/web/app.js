@@ -1,0 +1,608 @@
+"use strict";
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+const $ = (sel, root = document) => root.querySelector(sel);
+
+// h builds an element. Text is always set as text, never parsed as HTML.
+function h(tag, attrs = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === "class") el.className = v;
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "dataset") Object.assign(el.dataset, v);
+    else if (v === true) el.setAttribute(k, "");
+    else el.setAttribute(k, v);
+  }
+  for (const c of children.flat()) {
+    if (c === undefined || c === null || c === false) continue;
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return el;
+}
+
+async function api(method, path, body) {
+  const opts = { method, headers: { "X-Relay-Admin": "1" }, credentials: "same-origin" };
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opts);
+  let data = null;
+  try { data = await res.json(); } catch { /* empty body */ }
+  if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
+  return data;
+}
+
+let toastTimer;
+function toast(msg) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove("show"), 3500);
+}
+
+function ago(iso) {
+  if (!iso) return "never";
+  const s = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+  return duration(s) + " ago";
+}
+
+function duration(s) {
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const hh = Math.floor(m / 60);
+  if (hh < 48) return `${hh}h ${m % 60}m`;
+  return `${Math.floor(hh / 24)}d ${hh % 24}h`;
+}
+
+function fmtTime(iso) {
+  const d = new Date(iso);
+  return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+// ---------------------------------------------------------------------------
+// Tabs
+// ---------------------------------------------------------------------------
+
+function showTab(name) {
+  for (const b of document.querySelectorAll(".tabs button")) {
+    b.setAttribute("aria-selected", String(b.dataset.tab === name));
+  }
+  for (const s of document.querySelectorAll(".tab")) s.hidden = s.id !== "tab-" + name;
+  if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
+  if (name === "config" && !configLoaded) loadConfig();
+  if (name === "logs") loadLogs();
+}
+
+document.addEventListener("click", (e) => {
+  const tab = e.target.closest("[data-tab]");
+  if (tab) showTab(tab.dataset.tab);
+  const go = e.target.closest("[data-goto]");
+  if (go) showTab(go.dataset.goto);
+});
+
+// ---------------------------------------------------------------------------
+// Status
+// ---------------------------------------------------------------------------
+
+let lastStatus = null;
+
+function setCard(id, level, rows) {
+  const card = document.getElementById(id);
+  card.querySelector("[data-dot]").className = "dot " + (level || "");
+  const dl = card.querySelector("[data-body]");
+  dl.replaceChildren(...rows.filter(Boolean).flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]));
+}
+
+function renderBanners(st) {
+  const box = $("#banners");
+  const items = [];
+  if (st.config_error) {
+    items.push(h("div", { class: "banner bad" },
+      h("p", {}, "Config problem: " + st.config_error),
+      h("button", { type: "button", class: "btn small", onclick: () => showTab("config") }, "Open config")));
+  }
+  if (st.state === "stopped") {
+    items.push(h("div", { class: "banner bad" },
+      h("p", {}, "The relay is stopped" + (st.error ? ": " + st.error : ".")),
+      h("button", { type: "button", class: "btn small", onclick: restart }, "Restart relay")));
+  }
+  if (st.state === "stopped" && !st.garmin.session_saved) {
+    items.push(h("div", { class: "banner warn" },
+      h("p", {}, "No Garmin session is saved yet. Log in to Garmin Messenger first."),
+      h("button", { type: "button", class: "btn small", onclick: () => showTab("login") }, "Log in")));
+  }
+  if (st.restart_needed) {
+    items.push(h("div", { class: "banner warn" },
+      h("p", {}, "The config was saved after the relay started. Restart to apply it."),
+      h("button", { type: "button", class: "btn small", onclick: restart }, "Restart now")));
+  }
+  box.replaceChildren(...items);
+}
+
+function renderStatus(st) {
+  lastStatus = st;
+  $("#version").textContent = `version ${st.version} · up ${duration(st.uptime_seconds)}`;
+
+  const pill = $("#state-pill");
+  const relay = st.relay;
+  let level = "", label = st.state;
+  if (st.state === "running" && relay) {
+    level = relay.health === "ok" ? "ok" : relay.health === "degraded" ? "warn" : "bad";
+    label = relay.health === "ok" ? "Relaying" : relay.health === "degraded" ? "Garmin reconnecting" : "Garmin down";
+  } else if (st.state === "starting") {
+    level = "warn"; label = "Starting…";
+  } else if (st.state === "stopped") {
+    level = "bad"; label = "Stopped";
+  }
+  pill.className = "pill " + level;
+  pill.textContent = label;
+
+  renderBanners(st);
+
+  // Garmin
+  let gLevel = "", gState = "Not running";
+  if (relay) {
+    if (relay.garmin_connected) { gLevel = "ok"; gState = "Connected"; }
+    else if (relay.health === "unhealthy") { gLevel = "bad"; gState = `Disconnected for ${duration(relay.garmin_down_seconds || 0)}`; }
+    else { gLevel = "warn"; gState = relay.garmin_down_seconds ? `Reconnecting (${duration(relay.garmin_down_seconds)})` : "Connecting…"; }
+  } else if (!st.garmin.session_saved) {
+    gLevel = "bad"; gState = "Not logged in";
+  }
+  setCard("card-garmin", gLevel, [
+    ["State", gState],
+    ["Account", st.garmin.phone || "—"],
+    ["Session", st.garmin.session_saved ? "Saved" : "None (log in)"],
+    relay && ["Relay started", ago(relay.started_at)],
+  ]);
+
+  // OpenWA
+  const p = st.openwa.probe;
+  let oLevel = "", oState = "Not checked";
+  if (p) {
+    if (p.ready) { oLevel = "ok"; oState = "Ready"; }
+    else if (p.reachable && p.status) { oLevel = "warn"; oState = `Session ${p.status} (pair it in the OpenWA dashboard)`; }
+    else { oLevel = "bad"; oState = p.reachable ? "Error" : "Unreachable"; }
+  }
+  setCard("card-openwa", oLevel, [
+    ["State", oState],
+    ["Session", p && p.name ? `${p.name}` : st.openwa.session || "—"],
+    p && p.phone && ["WhatsApp", p.phone],
+    ["Gateway", h("span", { class: "mono" }, st.openwa.url || "—")],
+    p && p.error && ["Error", p.error],
+  ]);
+
+  // Webhook
+  let wLevel = "", wState = "Unknown";
+  if (p) {
+    if (p.webhook === "registered") { wLevel = "ok"; wState = "Registered and active"; }
+    else if (p.webhook === "inactive") { wLevel = "warn"; wState = "Registered but inactive"; }
+    else if (p.webhook === "missing") {
+      wLevel = st.webhook.register ? "warn" : "bad";
+      wState = st.webhook.register ? "Not registered yet (the relay registers it at start)" : "Not registered in OpenWA";
+    } else if (!p.reachable || p.error) { wLevel = ""; wState = "Unknown (OpenWA not reachable)"; }
+  }
+  setCard("card-webhook", wLevel, [
+    ["State", wState],
+    ["OpenWA posts to", h("span", { class: "mono" }, st.webhook.url || "—")],
+    ["Relay listens on", h("span", { class: "mono" }, st.webhook.listen || "—")],
+    ["Auto-register", st.webhook.register ? "Yes" : "No"],
+    p && p.webhook_error && ["Error", p.webhook_error],
+  ]);
+
+  // Traffic
+  const t = relay ? relay.traffic : null;
+  const stat = (label, n, fails, last) => h("div", { class: "stat" },
+    h("span", { class: "label" }, label),
+    h("span", { class: "value" }, t ? n : "—"),
+    h("span", { class: "meta" }, t ? "Last: " + ago(last) : "Relay not running"),
+    t && fails ? h("span", { class: "meta bad" }, `${fails} failed`) : null);
+  $("#traffic").replaceChildren(
+    stat("Garmin → WhatsApp", t && t.garmin_to_whatsapp, t && t.garmin_to_whatsapp_failed, t && t.last_garmin_to_whatsapp),
+    stat("WhatsApp → Garmin", t && t.whatsapp_to_garmin, t && t.whatsapp_to_garmin_failed, t && t.last_whatsapp_to_garmin));
+
+  // Chats
+  const rows = [];
+  const testBtn = (chat) => h("button", { type: "button", class: "btn small", onclick: (e) => sendTest(chat, e.currentTarget) }, "Send test");
+  for (const m of st.mappings) {
+    rows.push(h("tr", {}, h("td", {}, "Mapping"), h("td", {}, m.name || "—"), h("td", { class: "mono" }, m.garmin), h("td", { class: "mono" }, m.whatsapp), h("td", {}, testBtn(m.whatsapp))));
+  }
+  for (const r of st.routes) {
+    (r.whatsapp || []).forEach((w, i) => {
+      rows.push(h("tr", {}, h("td", {}, i === 0 ? "Route" : ""), h("td", {}, i === 0 ? r.name || "—" : ""),
+        h("td", { class: "mono" }, i === 0 ? (r.garmin || []).join(", ") : ""), h("td", { class: "mono" }, w), h("td", {}, testBtn(w))));
+    });
+  }
+  if (st.fallback) rows.push(h("tr", {}, h("td", {}, "Fallback"), h("td", {}, "—"), h("td", {}, "any other sender"), h("td", { class: "mono" }, st.fallback), h("td", {}, testBtn(st.fallback))));
+  if (st.alerts) rows.push(h("tr", {}, h("td", {}, "Alerts"), h("td", {}, "—"), h("td", {}, "—"), h("td", { class: "mono" }, st.alerts), h("td", {}, testBtn(st.alerts))));
+  if (!rows.length) rows.push(h("tr", {}, h("td", { colspan: "5", class: "empty" }, "No chats configured.")));
+  $("#chats tbody").replaceChildren(...rows);
+
+  const phone = $("#otp-request [name=phone]");
+  if (!phone.value && st.garmin.phone) phone.value = st.garmin.phone;
+}
+
+async function refreshStatus(force) {
+  try {
+    renderStatus(await api("GET", "/api/status" + (force ? "?refresh=1" : "")));
+  } catch (e) {
+    $("#state-pill").className = "pill bad";
+    $("#state-pill").textContent = "Admin page unreachable";
+  }
+  try {
+    const logs = await api("GET", "/api/logs");
+    renderRecentProblems(logs);
+    if (!$("#tab-logs").hidden) renderLogs(logs);
+  } catch { /* shown by the status pill */ }
+}
+
+function logItem(e) {
+  return h("li", {},
+    h("span", { class: "t" }, fmtTime(e.time)),
+    h("span", { class: "l " + e.level }, e.level),
+    h("span", {}, e.message, e.attrs ? h("span", { class: "a mono" }, e.attrs) : null));
+}
+
+function renderRecentProblems(logs) {
+  const probs = logs.filter((e) => e.level === "WARN" || e.level === "ERROR").slice(-6).reverse();
+  $("#recent-problems").replaceChildren(...(probs.length ? probs.map(logItem) : [h("li", { class: "empty" }, "Nothing to report.")]));
+}
+
+const levelRank = { DEBUG: 0, INFO: 1, WARN: 2, ERROR: 3 };
+function renderLogs(logs) {
+  const min = levelRank[$("#log-level").value] ?? 1;
+  const list = logs.filter((e) => (levelRank[e.level] ?? 1) >= min).reverse();
+  $("#logs").replaceChildren(...(list.length ? list.map(logItem) : [h("li", { class: "empty" }, "No log records yet.")]));
+}
+
+async function loadLogs() {
+  try { renderLogs(await api("GET", "/api/logs")); } catch (e) { toast(e.message); }
+}
+$("#log-level").addEventListener("change", loadLogs);
+
+async function sendTest(chat, btn) {
+  btn.disabled = true;
+  try {
+    await api("POST", "/api/test-whatsapp", { chat });
+    toast(`Test message sent to ${chat}`);
+  } catch (e) {
+    toast(`Test to ${chat} failed: ${e.message}`);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function restart() {
+  const btn = $("#restart-btn");
+  btn.disabled = true;
+  try {
+    await api("POST", "/api/restart");
+    toast("Restarting the relay…");
+    setTimeout(() => refreshStatus(true), 1500);
+  } catch (e) {
+    toast("Restart failed: " + e.message);
+  } finally {
+    setTimeout(() => { btn.disabled = false; }, 1500);
+  }
+}
+$("#restart-btn").addEventListener("click", restart);
+
+// ---------------------------------------------------------------------------
+// Config editor
+// ---------------------------------------------------------------------------
+
+let configLoaded = false;
+let secretsSet = {};
+
+// A header list, shown under a section's fields. Names come with a dropdown
+// of common choices and accept any other name too.
+function headerList(help, suggestions) {
+  return {
+    key: "headers", title: "Custom headers", help, two: true,
+    cols: [
+      { key: "name", label: "Header", placeholder: "Pick or type a name", options: suggestions },
+      { key: "value", label: "Value", secret: true },
+    ],
+  };
+}
+const AUTH_HEADERS = ["Authorization", "CF-Access-Client-Id", "CF-Access-Client-Secret", "Proxy-Authorization"];
+
+// Field kinds: text, number, bool, secret, select.
+const SECTIONS = [
+  { title: "Garmin", key: "garmin", fields: [
+    { key: "phone", label: "Phone number", help: "The relay's Garmin Messenger account, E.164 (e.g. +4712345678)." },
+    { key: "session_dir", label: "Session directory", help: "Where the Garmin login is stored." },
+  ] },
+  { title: "OpenWA", key: "openwa", fields: [
+    { key: "url", label: "Gateway URL", help: "e.g. http://openwa:2785" },
+    { key: "api_key", label: "API key", kind: "secret", help: "Operator role." },
+    { key: "session", label: "Session", help: "Name or UUID of the WhatsApp session in OpenWA." },
+    { key: "max_media_mb", label: "Max media (MB)", kind: "number", help: "Largest WhatsApp attachment sent to Garmin." },
+  ], lists: [headerList(
+    "Sent with every request from the relay to OpenWA, e.g. a Cloudflare Access service token or a token for another proxy in front of OpenWA. Values are never shown: leave one blank to keep it.",
+    [...AUTH_HEADERS, "X-Forwarded-For", "User-Agent"])] },
+  { title: "Webhook", key: "openwa.webhook", fields: [
+    { key: "listen", label: "Listen address", help: "e.g. :8090" },
+    { key: "path", label: "Path" },
+    { key: "url", label: "URL OpenWA posts to", help: "e.g. http://relay:8090/webhooks/openwa" },
+    { key: "secret", label: "Signing secret", kind: "secret", help: "16+ characters." },
+    { key: "register", label: "Register the webhook in OpenWA at start", kind: "bool" },
+  ], lists: [headerList(
+    "Sent by OpenWA with each delivery to the relay, e.g. when the relay is behind a proxy that wants a token. Set when the relay registers the webhook. Values are never shown: leave one blank to keep it.",
+    [...AUTH_HEADERS, "X-Webhook-Token"])] },
+  { title: "Mappings", key: "mappings", kind: "list",
+    help: "One Garmin sender ↔ one WhatsApp chat. Messages flow both ways.",
+    cols: [
+      { key: "name", label: "Name", placeholder: "Dad (inReach)" },
+      { key: "garmin", label: "Garmin address", placeholder: "+4798765432 or name@example.com" },
+      { key: "whatsapp", label: "WhatsApp chat", placeholder: "4791234567@c.us or +47 912 34 567" },
+    ] },
+  { title: "Routes", key: "routes", kind: "list",
+    help: "Route by recipient: a message sent from the inReach to the relay and to one of these addresses is posted in every listed chat. Separate several values with commas.",
+    cols: [
+      { key: "name", label: "Name", placeholder: "Family" },
+      { key: "garmin", label: "Garmin recipients", placeholder: "mom@example.com, +4791111111", list: true },
+      { key: "whatsapp", label: "WhatsApp chats", placeholder: "120363…@g.us, +47 922 22 222", list: true },
+    ] },
+  { title: "Fallback", key: "fallback", fields: [
+    { key: "whatsapp", label: "Catch-all chat", help: "For Garmin senders without a mapping. Empty drops them." },
+  ] },
+  { title: "Forwarding", key: "forwarding", fields: [
+    { key: "forward_text", label: "Forward text", kind: "bool" },
+    { key: "forward_media", label: "Forward media", kind: "bool" },
+    { key: "forward_location", label: "Forward locations", kind: "bool" },
+    { key: "prefix_sender_name", label: "Prefix group messages with the sender's name", kind: "bool" },
+    { key: "mark_satellite", label: "Mark satellite messages with 🛰️", kind: "bool" },
+    { key: "reply_window_days", label: "Reply window (days)", kind: "number", help: "How long a forwarded message can be quoted to reply." },
+  ] },
+  { title: "Alerts", key: "alerts", fields: [
+    { key: "whatsapp", label: "Alert chat", help: "Gets a message when Garmin disconnects or the session expires. Empty disables alerts." },
+    { key: "cooldown_minutes", label: "Cooldown (minutes)", kind: "number" },
+  ] },
+  { title: "Logging", key: "log", fields: [
+    { key: "level", label: "Level", kind: "select", options: ["trace", "debug", "info", "warn", "error"], def: "info", help: "Applies after the process restarts." },
+    { key: "pretty", label: "Human-readable output", kind: "bool" },
+  ] },
+  { title: "Admin page", key: "admin", fields: [
+    { key: "listen", label: "Listen address", help: "Applies after the process restarts. Empty turns this page off." },
+    { key: "password", label: "Password", kind: "secret", help: "Required unless the address is loopback. Applies after the process restarts." },
+  ] },
+];
+
+function getPath(obj, path) {
+  return path.split(".").reduce((o, k) => (o == null ? undefined : o[k]), obj);
+}
+function setPath(obj, path, value) {
+  const keys = path.split(".");
+  let o = obj;
+  for (const k of keys.slice(0, -1)) o = o[k] = o[k] && typeof o[k] === "object" ? o[k] : {};
+  o[keys.at(-1)] = value;
+}
+
+function fieldInput(sectionKey, f, value) {
+  const name = sectionKey + "." + f.key;
+  if (f.kind === "bool") {
+    return h("label", { class: "check" }, h("input", { type: "checkbox", name, checked: !!value }), f.label);
+  }
+  let input;
+  if (f.kind === "select") {
+    // Match case-insensitively; an unknown value is kept as its own option so
+    // saving never silently changes it to the first one.
+    const cur = String(value ?? "").toLowerCase();
+    const opts = f.options.includes(cur) || cur === "" ? f.options : [cur, ...f.options];
+    input = h("select", { name }, ...opts.map((o) => h("option", { value: o, selected: o === (cur || f.def) }, o)));
+  } else if (f.kind === "secret") {
+    const set = secretsSet[name];
+    input = h("input", { type: "password", name, autocomplete: "new-password", placeholder: set ? "•••••••• (unchanged)" : "not set" });
+  } else {
+    input = h("input", { type: f.kind === "number" ? "number" : "text", name, value: value ?? "", min: f.kind === "number" ? "0" : null });
+  }
+  return h("label", {}, f.label, input, f.help ? h("span", { class: "help" }, f.help) : null);
+}
+
+let datalistSeq = 0;
+
+function listRow(section, item = {}, datalists = {}) {
+  const row = h("div", { class: section.two ? "rowedit two" : "rowedit" },
+    ...section.cols.map((c) => {
+      const v = item[c.key];
+      if (c.options) {
+        return h("label", {}, c.label, h("input", {
+          type: "text", "data-col": c.key, list: datalists[c.key], placeholder: c.placeholder,
+          autocomplete: "off", spellcheck: "false", value: v ?? "",
+        }));
+      }
+      if (c.secret) {
+        // A stored row comes back without its value: blank keeps it.
+        return h("label", {}, c.label, h("input", {
+          type: "password", "data-col": c.key, autocomplete: "new-password",
+          placeholder: item.name ? "•••••••• (unchanged)" : "",
+        }));
+      }
+      return h("label", {}, c.label, h("input", {
+        type: "text", "data-col": c.key, "data-list": c.list ? "1" : null, placeholder: c.placeholder,
+        value: Array.isArray(v) ? v.join(", ") : v ?? "",
+      }));
+    }),
+    h("button", { type: "button", class: "btn small danger", "aria-label": "Remove", onclick: () => row.remove() }, "Remove"));
+  return row;
+}
+
+// listEditor renders the rows of a list stored at path, with an Add button.
+function listEditor(s, path, items) {
+  const datalists = {};
+  const lists = [];
+  for (const c of s.cols) {
+    if (!c.options) continue;
+    const id = "dl-" + ++datalistSeq;
+    datalists[c.key] = id;
+    lists.push(h("datalist", { id }, ...c.options.map((o) => h("option", { value: o }))));
+  }
+  const rows = h("div", { class: "rows", "data-list-key": path, "data-list-section": s.title },
+    ...(items || []).map((it) => listRow(s, it, datalists)));
+  return [
+    ...lists,
+    s.help ? h("p", { class: "hint" }, s.help) : null,
+    rows,
+    h("div", { class: "row addrow" },
+      h("button", { type: "button", class: "btn small", onclick: () => rows.append(listRow(s, {}, datalists)) },
+        s.addLabel || "Add")),
+  ];
+}
+
+function renderConfig(cfg) {
+  const out = [];
+  for (const s of SECTIONS) {
+    if (s.kind === "list") {
+      out.push(h("fieldset", {}, h("legend", {}, s.title), ...listEditor(s, s.key, getPath(cfg, s.key))));
+      continue;
+    }
+    const obj = getPath(cfg, s.key) || {};
+    out.push(h("fieldset", {}, h("legend", {}, s.title),
+      h("div", { class: "fields" }, ...s.fields.map((f) => fieldInput(s.key, f, obj[f.key]))),
+      ...(s.lists || []).map((l) => h("div", { class: "sublist" }, h("h3", {}, l.title),
+        ...listEditor({ ...l, addLabel: "Add header" }, s.key + "." + l.key, obj[l.key])))));
+  }
+  $("#config-sections").replaceChildren(...out);
+}
+
+function collectList(path) {
+  const items = [];
+  for (const row of document.querySelectorAll(`[data-list-key="${path}"] .rowedit`)) {
+    const it = {};
+    let empty = true;
+    for (const inp of row.querySelectorAll("input[data-col]")) {
+      const v = inp.value.trim();
+      if (v) empty = false;
+      it[inp.dataset.col] = inp.dataset.list ? v.split(",").map((x) => x.trim()).filter(Boolean) : v;
+    }
+    if (!empty) items.push(it);
+  }
+  return items;
+}
+
+function collectConfig() {
+  const cfg = {};
+  for (const s of SECTIONS) {
+    if (s.kind === "list") {
+      setPath(cfg, s.key, collectList(s.key));
+      continue;
+    }
+    for (const l of s.lists || []) setPath(cfg, s.key + "." + l.key, collectList(s.key + "." + l.key));
+    for (const f of s.fields) {
+      const el = document.querySelector(`[name="${s.key}.${f.key}"]`);
+      let v;
+      if (f.kind === "bool") v = el.checked;
+      else if (f.kind === "number") v = el.value === "" ? 0 : Number(el.value);
+      else v = el.value.trim();
+      setPath(cfg, `${s.key}.${f.key}`, v);
+    }
+  }
+  return cfg;
+}
+
+function configMsg(text, cls) {
+  const m = $("#config-msg");
+  m.className = cls || "";
+  m.textContent = text;
+}
+
+async function loadConfig() {
+  try {
+    const data = await api("GET", "/api/config");
+    secretsSet = data.secrets_set || {};
+    $("#config-path").textContent = "Editing " + data.path + ". Comments in the file are kept. Secrets left blank stay as they are.";
+    renderConfig(data.config);
+    configLoaded = true;
+    configMsg("");
+  } catch (e) {
+    configMsg("Could not load the config: " + e.message, "bad");
+  }
+}
+$("#config-reload").addEventListener("click", loadConfig);
+
+$("#config-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = e.submitter;
+  btn.disabled = true;
+  configMsg("Saving…");
+  try {
+    await api("PUT", "/api/config", collectConfig());
+    configMsg("Saved. Restart the relay to apply it.", "ok");
+    await loadConfig();
+    configMsg("Saved. Restart the relay to apply it.", "ok");
+    refreshStatus(true);
+  } catch (err) {
+    configMsg(err.message, "bad");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Garmin login
+// ---------------------------------------------------------------------------
+
+function loginMsg(text, cls) {
+  const m = $("#login-msg");
+  m.className = cls || "";
+  m.textContent = text;
+}
+
+$("#otp-request").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = e.submitter;
+  btn.disabled = true;
+  loginMsg("Requesting a code…");
+  try {
+    const res = await api("POST", "/api/garmin/login/request", { phone: e.target.phone.value.trim() });
+    $("#otp-request").hidden = true;
+    $("#otp-confirm").hidden = false;
+    $("#otp-confirm [name=code]").focus();
+    loginMsg(`Code sent to ${res.phone}. It is valid for a few minutes.`, "ok");
+  } catch (err) {
+    loginMsg(err.message, "bad");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("#otp-confirm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = e.submitter;
+  btn.disabled = true;
+  loginMsg("Logging in…");
+  try {
+    await api("POST", "/api/garmin/login/confirm", { code: e.target.code.value.trim() });
+    e.target.code.value = "";
+    $("#otp-confirm").hidden = true;
+    $("#otp-request").hidden = false;
+    loginMsg("Logged in. The relay is restarting with the new session.", "ok");
+    setTimeout(() => refreshStatus(true), 2000);
+  } catch (err) {
+    loginMsg(err.message, "bad");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("#otp-restart").addEventListener("click", () => {
+  $("#otp-confirm").hidden = true;
+  $("#otp-request").hidden = false;
+  loginMsg("");
+});
+
+// ---------------------------------------------------------------------------
+// Start
+// ---------------------------------------------------------------------------
+
+const initial = location.hash.slice(1);
+showTab(["status", "config", "login", "logs"].includes(initial) ? initial : "status");
+refreshStatus(true);
+setInterval(() => { if (!document.hidden) refreshStatus(false); }, 5000);

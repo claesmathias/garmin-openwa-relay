@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>garmin-openwa-relay</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%232f7d5b'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="logo" aria-hidden="true"></span>
+    <div>
+      <h1>garmin-openwa-relay</h1>
+      <p class="sub" id="version">…</p>
+    </div>
+  </div>
+  <div class="top-actions">
+    <span class="pill" id="state-pill">…</span>
+    <button type="button" class="btn" id="restart-btn">Restart relay</button>
+  </div>
+</header>
+
+<nav class="tabs" role="tablist">
+  <button type="button" role="tab" data-tab="status" aria-selected="true">Status</button>
+  <button type="button" role="tab" data-tab="config" aria-selected="false">Config</button>
+  <button type="button" role="tab" data-tab="login" aria-selected="false">Garmin login</button>
+  <button type="button" role="tab" data-tab="logs" aria-selected="false">Logs</button>
+</nav>
+
+<main>
+  <div id="banners"></div>
+
+  <section id="tab-status" class="tab">
+    <div class="grid cards">
+      <article class="card" id="card-garmin">
+        <h2><span class="dot" data-dot></span>Garmin Messenger</h2>
+        <dl data-body></dl>
+      </article>
+      <article class="card" id="card-openwa">
+        <h2><span class="dot" data-dot></span>WhatsApp (OpenWA)</h2>
+        <dl data-body></dl>
+      </article>
+      <article class="card" id="card-webhook">
+        <h2><span class="dot" data-dot></span>Webhook</h2>
+        <dl data-body></dl>
+      </article>
+    </div>
+
+    <article class="card">
+      <h2>Traffic since the relay started</h2>
+      <div class="grid traffic" id="traffic"></div>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <h2>Chats</h2>
+        <p class="hint">Send a test message to check that OpenWA can post in a chat.</p>
+      </div>
+      <div class="table-wrap">
+        <table class="table" id="chats">
+          <thead><tr><th>Kind</th><th>Name</th><th>Garmin</th><th>WhatsApp</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <h2>Recent warnings and errors</h2>
+        <button type="button" class="link" data-goto="logs">All logs →</button>
+      </div>
+      <ul class="loglist" id="recent-problems"></ul>
+    </article>
+  </section>
+
+  <section id="tab-config" class="tab" hidden>
+    <form id="config-form" autocomplete="off" novalidate>
+      <p class="hint" id="config-path"></p>
+      <div id="config-sections"></div>
+      <div class="savebar">
+        <span id="config-msg" role="status"></span>
+        <button type="button" class="btn ghost" id="config-reload">Discard changes</button>
+        <button type="submit" class="btn primary">Save config</button>
+      </div>
+    </form>
+  </section>
+
+  <section id="tab-login" class="tab" hidden>
+    <article class="card narrow">
+      <h2>Log in to Garmin Messenger</h2>
+      <p class="hint">Garmin sends a 6-digit code by SMS to the relay's phone number. After a successful login the relay restarts with the new session.</p>
+      <form id="otp-request" class="stack" novalidate>
+        <label>Phone number (E.164)
+          <input name="phone" type="tel" placeholder="+4712345678" required>
+        </label>
+        <button type="submit" class="btn primary">Send SMS code</button>
+      </form>
+      <form id="otp-confirm" class="stack" hidden novalidate>
+        <label>Code from the SMS
+          <input name="code" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="one-time-code" required>
+        </label>
+        <div class="row">
+          <button type="submit" class="btn primary">Log in</button>
+          <button type="button" class="btn ghost" id="otp-restart">Send a new code</button>
+        </div>
+      </form>
+      <p id="login-msg" role="status"></p>
+    </article>
+  </section>
+
+  <section id="tab-logs" class="tab" hidden>
+    <article class="card">
+      <div class="card-head">
+        <h2>Logs</h2>
+        <label class="inline">Show
+          <select id="log-level">
+            <option value="INFO">info and above</option>
+            <option value="WARN">warnings and errors</option>
+            <option value="ERROR">errors</option>
+          </select>
+        </label>
+      </div>
+      <p class="hint">The latest 300 records at info level or above, newest first. Debug output only goes to the process log.</p>
+      <ul class="loglist full" id="logs"></ul>
+    </article>
+  </section>
+</main>
+<div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

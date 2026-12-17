@@ -177,7 +177,7 @@ func TestLiveWebhookRoundTrip(t *testing.T) {
 	go srv.Serve(ln)
 	t.Cleanup(func() { srv.Close() })
 
-	id, created, err := ow.EnsureWebhook(ctx, hookURL, secret, []string{chat})
+	id, created, err := ow.EnsureWebhook(ctx, hookURL, secret, []string{chat}, nil)
 	require.NoError(t, err, "registering the webhook (is its host in OpenWA's SSRF_ALLOWED_HOSTS?)")
 	t.Cleanup(func() {
 		if created {

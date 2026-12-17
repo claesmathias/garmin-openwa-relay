@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -29,6 +30,9 @@ var (
 )
 
 const defaultConfig = "config.yaml"
+
+// recentLogs keeps the latest log records for the admin page.
+var recentLogs = relay.NewLogBuffer(300)
 
 func main() {
 	if len(os.Args) < 2 {
@@ -121,7 +125,8 @@ func sessionDir(cfg *relay.Config) string {
 
 // setupLogger configures zerolog and slog from the log config.
 func setupLogger(cfg *relay.Config) {
-	level, err := zerolog.ParseLevel(cfg.Log.Level)
+	name := strings.ToLower(strings.TrimSpace(cfg.Log.Level))
+	level, err := zerolog.ParseLevel(name)
 	if err != nil {
 		level = zerolog.InfoLevel
 	}
@@ -131,7 +136,7 @@ func setupLogger(cfg *relay.Config) {
 	}
 
 	var slogLevel slog.Level
-	switch cfg.Log.Level {
+	switch name {
 	case "trace":
 		slogLevel = slog.Level(-8)
 	case "debug":
@@ -148,7 +153,7 @@ func setupLogger(cfg *relay.Config) {
 	if cfg.Log.Pretty {
 		h = slog.NewTextHandler(os.Stderr, opts)
 	}
-	slog.SetDefault(slog.New(h))
+	slog.SetDefault(slog.New(recentLogs.Handler(h)))
 }
 
 func cmdInit() {
@@ -283,6 +288,12 @@ func cmdStatus() {
 	if cfg.Fallback.WhatsApp != "" {
 		fmt.Printf("  %-20s %-24s  -> %s\n", "(fallback)", "any other sender", cfg.Fallback.WhatsApp)
 	}
+	if len(cfg.Routes) > 0 {
+		fmt.Println("\nRoutes (by recipient; replies go back to the sender):")
+		for _, rt := range cfg.Routes {
+			fmt.Printf("  %-20s %-24s  -> %s\n", rt.Name, strings.Join(rt.Garmin, ", "), strings.Join(rt.WhatsApp, ", "))
+		}
+	}
 	if !ok {
 		os.Exit(1)
 	}
@@ -302,6 +313,13 @@ func cmdTestWhatsApp() {
 		}
 		if cfg.Fallback.WhatsApp != "" {
 			chats = append(chats, cfg.Fallback.WhatsApp)
+		}
+		for _, rt := range cfg.Routes {
+			for _, w := range rt.WhatsApp {
+				if !slices.Contains(chats, w) {
+					chats = append(chats, w)
+				}
+			}
 		}
 	}
 
@@ -327,31 +345,109 @@ func cmdTestWhatsApp() {
 }
 
 func cmdRun() {
-	cfg := loadConfig(true)
+	path := flagValue("config", defaultConfig)
+	cfg := loadConfig(false)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
+	// Without the admin page the relay runs once, as before. With it, the
+	// page stays up across restarts and failed starts, so the config can be
+	// fixed and Garmin logged in from the browser.
+	if cfg.Admin.Listen == "" {
+		if err := cfg.Validate(); err != nil {
+			fmt.Fprintf(os.Stderr, "Invalid config: %v\n", err)
+			os.Exit(1)
+		}
+		if err := runRelay(ctx, cfg, nil); err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			os.Exit(1)
+		}
+		log.Info().Msg("Shutdown complete")
+		return
+	}
+
+	if !relay.IsLoopbackListen(cfg.Admin.Listen) && len(cfg.Admin.Password) < 8 {
+		fmt.Fprintln(os.Stderr, "Invalid config: admin.password (8+ characters) is required when admin.listen is not a loopback address")
+		os.Exit(1)
+	}
+	admin := relay.NewAdmin(path, cfg.Admin, Version, recentLogs, slog.Default())
+	if err := admin.Start(ctx, cfg.Admin.Listen); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+
+	for ctx.Err() == nil {
+		admin.SetStarting()
+		runCtx, stopRun := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() {
+			cfg, err := relay.Load(path)
+			if err == nil {
+				err = cfg.Validate()
+			}
+			if err != nil {
+				done <- fmt.Errorf("config: %w", err)
+				return
+			}
+			done <- runRelay(runCtx, cfg, admin)
+		}()
+
+		var err error
+		restart := false
+		select {
+		case err = <-done:
+		case <-admin.RestartRequested():
+			restart = true
+			stopRun()
+			err = <-done
+		}
+		stopRun()
+		if ctx.Err() != nil {
+			break
+		}
+		if restart {
+			slog.Info("Restarting the relay")
+			continue
+		}
+		if err != nil {
+			slog.Error("Relay stopped; fix it on the admin page, then restart", "error", err)
+		} else {
+			slog.Warn("Relay stopped; restart it from the admin page")
+		}
+		admin.SetStopped(err)
+		select {
+		case <-ctx.Done():
+		case <-admin.RestartRequested():
+			slog.Info("Restarting the relay")
+		}
+	}
+	log.Info().Msg("Shutdown complete")
+}
+
+// runRelay starts one relay with cfg and blocks until ctx is cancelled or the
+// relay fails. admin, if not nil, is told when the relay is running.
+func runRelay(ctx context.Context, cfg *relay.Config, admin *relay.Admin) error {
 	r, err := relay.New(cfg, slog.Default())
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error creating relay: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("creating relay: %w", err)
 	}
 	if err := r.Resume(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "Error loading Garmin session: %v\n\nRun 'garmin-openwa-relay login' to authenticate.\n", err)
-		os.Exit(1)
+		return fmt.Errorf("loading Garmin session: %w\n\nRun 'garmin-openwa-relay login' (or log in on the admin page) to authenticate", err)
 	}
 
-	log.Info().Str("version", Version).Str("phone", cfg.Garmin.Phone).Int("mappings", len(cfg.Mappings)).
-		Msg("Starting garmin-openwa-relay")
-
+	slog.Info("Starting garmin-openwa-relay", "version", Version, "phone", cfg.Garmin.Phone,
+		"mappings", len(cfg.Mappings), "routes", len(cfg.Routes))
+	if admin != nil {
+		admin.SetRunning(r)
+	}
 	err = r.Run(ctx)
 	r.Stop()
 	if err != nil {
-		log.Error().Err(err).Msg("Relay exited with error")
-		os.Exit(1)
+		slog.Error("Relay exited with error", "error", err)
+		return err
 	}
-	log.Info().Msg("Shutdown complete")
+	return nil
 }
 
 // cmdHealthcheck queries the running relay's /healthz and exits 0 when it

@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -23,9 +26,11 @@ type sentGarmin struct {
 }
 
 type fakeGarmin struct {
-	mu   sync.Mutex
-	sent []sentGarmin
-	err  error
+	mu      sync.Mutex
+	sent    []sentGarmin
+	err     error
+	members []gm.UserInfoModel
+	lookups int
 }
 
 func (f *fakeGarmin) SendMessage(_ context.Context, to []string, body string, _ ...gm.SendMessageOption) (*gm.SendMessageV2Response, error) {
@@ -48,6 +53,16 @@ func (f *fakeGarmin) DownloadMedia(context.Context, uuid.UUID, uuid.UUID, uuid.U
 
 func (f *fakeGarmin) GetConversationDetail(context.Context, uuid.UUID, ...gm.GetConversationDetailOption) (*gm.ConversationDetailModel, error) {
 	return nil, fmt.Errorf("not in test")
+}
+
+func (f *fakeGarmin) GetConversationMembers(context.Context, uuid.UUID) ([]gm.UserInfoModel, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lookups++
+	if f.members == nil {
+		return nil, fmt.Errorf("not in test")
+	}
+	return f.members, nil
 }
 
 type sentWA struct {
@@ -293,7 +308,13 @@ func TestWALocation(t *testing.T) {
 
 func TestConfigValidation(t *testing.T) {
 	cfg := baseConfig()
-	cfg.Mappings[0].WhatsApp = "+4790000001"
+	cfg.Mappings[0].WhatsApp = "+47 900 00 001"
+	cfg.normalize()
+	assert.NoError(t, cfg.Validate(), "phone numbers are accepted")
+	assert.Equal(t, "4790000001@c.us", cfg.Mappings[0].WhatsApp)
+
+	cfg = baseConfig()
+	cfg.Mappings[0].WhatsApp = "not-a-chat"
 	cfg.normalize()
 	assert.ErrorContains(t, cfg.Validate(), "not a chat ID")
 
@@ -387,4 +408,244 @@ func TestStanzaID(t *testing.T) {
 	assert.Equal(t, "3EB0C767", stanzaID("true_4712345678@c.us_3EB0C767"))
 	assert.Equal(t, "3EB0C7", stanzaID("false_120363@g.us_3EB0C7_4799@c.us"))
 	assert.Equal(t, "RAW", stanzaID("RAW"))
+}
+
+// Garmin's message history reports senders by the user ID it derives from
+// their address (UUID v5), not by the address itself.
+func garminUserID(addr string) string { return gm.PhoneToHermesUserID(addr) }
+
+func TestGarminSenderAsUserIDMatchesMapping(t *testing.T) {
+	r, g, w := testRelay(t, baseConfig())
+	// Members lookup fails: the mapping still matches on the derived ID.
+	r.handleGarminMessage(context.Background(), garminMsg(garminUserID("+4711111111"), "Camp reached"))
+	require.Len(t, w.sent, 1)
+	assert.Equal(t, "4790000001@c.us", w.sent[0].To)
+	assert.Equal(t, "Camp reached", w.sent[0].Text)
+	assert.Equal(t, 1, g.lookups)
+}
+
+func TestGarminOwnUserIDIsNotEchoed(t *testing.T) {
+	r, _, w := testRelay(t, baseConfig())
+	r.handleGarminMessage(context.Background(), garminMsg(garminUserID("+4700000000"), "sent by the relay account"))
+	assert.Empty(t, w.sent)
+}
+
+func TestGarminUserIDResolvedToAddressForFallbackAndReplies(t *testing.T) {
+	cfg := baseConfig()
+	cfg.Fallback.WhatsApp = "4790000009@c.us"
+	r, g, w := testRelay(t, cfg)
+	friend := "friend@example.com"
+	id := garminUserID(friend)
+	g.members = []gm.UserInfoModel{{UserIdentifier: &id, Address: &friend}}
+
+	r.handleGarminMessage(context.Background(), garminMsg(id, "hello"))
+	require.Len(t, w.sent, 1)
+	assert.Equal(t, "*friend@example.com*: hello", w.sent[0].Text, "labelled with the address, not the ID")
+
+	r.handleGarminMessage(context.Background(), garminMsg(id, "again"))
+	assert.Equal(t, 1, g.lookups, "members are looked up once per user")
+
+	r.handleWAMessage(context.Background(), waMsg(t, `{
+		"id": "U9", "type": "text", "body": "hi back",
+		"from": "4790000009@c.us", "chatId": "4790000009@c.us",
+		"quotedMessage": {"id": "STANZA1"}}`))
+	require.Len(t, g.sent, 1)
+	assert.Equal(t, []string{friend}, g.sent[0].To, "the reply goes to the address")
+}
+
+func TestGarminSatelliteMarker(t *testing.T) {
+	sat, inet := gm.SentViaSatellite, gm.SentViaInternet
+	cases := []struct {
+		name string
+		via  *gm.SentVia
+		mark bool
+		want string
+	}{
+		{"satellite", &sat, true, "🛰️ Camp reached"},
+		{"internet", &inet, true, "Camp reached"},
+		{"unknown", nil, true, "Camp reached"},
+		{"disabled", &sat, false, "Camp reached"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cfg := baseConfig()
+			cfg.Forwarding.MarkSatellite = c.mark
+			r, _, w := testRelay(t, cfg)
+			msg := garminMsg("+4711111111", "Camp reached")
+			msg.SentVia = c.via
+			r.handleGarminMessage(context.Background(), msg)
+			require.Len(t, w.sent, 1)
+			assert.Equal(t, c.want, w.sent[0].Text)
+		})
+	}
+}
+
+// --- recipient routes -------------------------------------------------------
+
+const inreach = "+4795555555" // the inReach user's own Garmin account
+
+func routeConfig() Config {
+	cfg := baseConfig()
+	cfg.Routes = []Route{
+		{Name: "Mom", Garmin: []string{"Mom@Mail.com", "+47 933 33 333"}, WhatsApp: []string{"+47 933 33 333", "120363000000000777@g.us"}},
+		{Name: "Family", Garmin: []string{"family@mail.com"}, WhatsApp: []string{"120363000000000777@g.us", "4794444444@c.us"}},
+	}
+	return cfg
+}
+
+// membersFor builds conversation members the way Garmin returns them.
+func membersFor(addrs ...string) []gm.UserInfoModel {
+	var out []gm.UserInfoModel
+	for _, a := range addrs {
+		id := garminUserID(normalizeGarminAddr(a))
+		out = append(out, gm.UserInfoModel{UserIdentifier: &id, Address: &a})
+	}
+	return out
+}
+
+func TestRouteConfigNormalizesAndValidates(t *testing.T) {
+	cfg := routeConfig()
+	cfg.normalize()
+	require.NoError(t, cfg.Validate())
+	assert.Equal(t, []string{"mom@mail.com", "+4793333333"}, cfg.Routes[0].Garmin)
+	assert.Equal(t, []string{"4793333333@c.us", "120363000000000777@g.us"}, cfg.Routes[0].WhatsApp)
+
+	cfg = routeConfig()
+	cfg.Routes[0].WhatsApp = nil
+	cfg.normalize()
+	assert.ErrorContains(t, cfg.Validate(), "at least one whatsapp")
+
+	cfg = routeConfig()
+	cfg.Routes[1].Garmin = nil
+	cfg.normalize()
+	assert.ErrorContains(t, cfg.Validate(), "at least one garmin")
+
+	cfg = routeConfig()
+	cfg.Routes[0].WhatsApp = []string{"4790000001@c.us"} // Dad's mapped chat
+	cfg.normalize()
+	assert.ErrorContains(t, cfg.Validate(), "also a mapping")
+
+	cfg = routeConfig()
+	cfg.Mappings = nil
+	cfg.normalize()
+	assert.NoError(t, cfg.Validate(), "routes alone are enough")
+}
+
+func TestGarminMessageRoutedByRecipient(t *testing.T) {
+	r, g, w := testRelay(t, routeConfig())
+	var delivered int
+	r.markDelivered = func(_, _ uuid.UUID) { delivered++ }
+	// inReach → {relay, mom@mail.com}: a group conversation with three members.
+	g.members = membersFor("+4700000000", inreach, "mom@mail.com")
+
+	msg := garminMsg(garminUserID(inreach), "Summit!")
+	r.handleGarminMessage(context.Background(), msg)
+
+	require.Len(t, w.sent, 2, "both of Mom's chats")
+	assert.Equal(t, "4793333333@c.us", w.sent[0].To)
+	assert.Equal(t, "120363000000000777@g.us", w.sent[1].To)
+	assert.Equal(t, "*"+inreach+"*: Summit!", w.sent[0].Text, "labelled with the sender's address")
+	assert.Equal(t, 1, delivered, "marked delivered once")
+}
+
+func TestGarminMessageToSeveralRoutesIsPostedOncePerChat(t *testing.T) {
+	r, g, w := testRelay(t, routeConfig())
+	g.members = membersFor("+4700000000", inreach, "+4793333333", "family@mail.com")
+	r.handleGarminMessage(context.Background(), garminMsg(inreach, "Home at 6"))
+
+	var chats []string
+	for _, s := range w.sent {
+		chats = append(chats, s.To)
+	}
+	assert.Equal(t, []string{"4793333333@c.us", "120363000000000777@g.us", "4794444444@c.us"}, chats,
+		"the shared group gets the message once")
+}
+
+func TestRouteUsesToFieldAndMappingName(t *testing.T) {
+	cfg := routeConfig()
+	cfg.Mappings = append(cfg.Mappings, Mapping{Name: "Mathias", Garmin: inreach, WhatsApp: "4796666666@c.us"})
+	r, _, w := testRelay(t, cfg)
+	msg := garminMsg(inreach, "ok")
+	msg.To = []string{"family@mail.com", "+4700000000"}
+	r.handleGarminMessage(context.Background(), msg)
+
+	require.Len(t, w.sent, 2)
+	assert.Equal(t, "*Mathias*: ok", w.sent[0].Text, "the sender's mapping names it")
+	assert.NotContains(t, []string{w.sent[0].To, w.sent[1].To}, "4796666666@c.us", "a route match replaces the sender mapping")
+}
+
+func TestNoRouteMatchFallsBackToSenderMapping(t *testing.T) {
+	cfg := routeConfig()
+	cfg.Mappings = append(cfg.Mappings, Mapping{Name: "Mathias", Garmin: inreach, WhatsApp: "4796666666@c.us"})
+	r, g, w := testRelay(t, cfg)
+	g.members = membersFor("+4700000000", inreach) // sent to the relay only
+
+	r.handleGarminMessage(context.Background(), garminMsg(garminUserID(inreach), "just to the relay"))
+	require.Len(t, w.sent, 1)
+	assert.Equal(t, "4796666666@c.us", w.sent[0].To)
+	assert.Equal(t, "just to the relay", w.sent[0].Text)
+}
+
+func TestRouteChatReplyGoesBackToSender(t *testing.T) {
+	r, g, w := testRelay(t, routeConfig())
+
+	// Before any Garmin message, a reply has nowhere to go.
+	r.handleWAMessage(context.Background(), waMsg(t, `{
+		"id": "R0", "type": "text", "body": "hello?", "contact": {"pushName": "Mom"},
+		"from": "4793333333@c.us", "chatId": "4793333333@c.us"}`))
+	assert.Empty(t, g.sent)
+	require.Len(t, w.sent, 1)
+	assert.Contains(t, w.sent[0].Text, "no recent Garmin message")
+
+	g.members = membersFor("+4700000000", inreach, "mom@mail.com")
+	r.handleGarminMessage(context.Background(), garminMsg(garminUserID(inreach), "Summit!"))
+
+	r.handleWAMessage(context.Background(), waMsg(t, `{
+		"id": "R1", "type": "text", "body": "Well done!", "contact": {"pushName": "Mom"},
+		"from": "4793333333@c.us", "chatId": "4793333333@c.us"}`))
+	require.Len(t, g.sent, 1)
+	assert.Equal(t, []string{inreach}, g.sent[0].To, "back to the sender, as an address")
+	assert.Equal(t, "Mom: Well done!", g.sent[0].Body, "route chats always name the WhatsApp sender")
+}
+
+func TestInboundChatsIncludeRouteChats(t *testing.T) {
+	r, _, _ := testRelay(t, routeConfig())
+	chats := r.inboundChats()
+	for _, c := range []string{"4793333333@c.us", "120363000000000777@g.us", "4794444444@c.us"} {
+		assert.Contains(t, chats, c)
+	}
+}
+
+func TestMsgStoreLatest(t *testing.T) {
+	s, err := NewMsgStore(t.TempDir(), 7)
+	require.NoError(t, err)
+	_, ok := s.Latest("c@c.us")
+	assert.False(t, ok)
+	require.NoError(t, s.Add(Forwarded{Stanza: "A", ChatID: "c@c.us", GarminFrom: "old", SentAt: time.Now().Add(-time.Hour)}))
+	require.NoError(t, s.Add(Forwarded{Stanza: "B", ChatID: "c@c.us", GarminFrom: "new", SentAt: time.Now()}))
+	require.NoError(t, s.Add(Forwarded{Stanza: "C", ChatID: "other@c.us", GarminFrom: "x", SentAt: time.Now().Add(time.Minute)}))
+	f, ok := s.Latest("c@c.us")
+	require.True(t, ok)
+	assert.Equal(t, "new", f.GarminFrom)
+}
+
+func TestLoadRoutesFromYAML(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(`
+garmin: {phone: "+4700000000"}
+openwa:
+  url: http://openwa:2785
+  session: test
+  webhook: {listen: ":8090", url: "http://relay:8090/webhooks/openwa", secret: "0123456789abcdef0123"}
+routes:
+  - name: "Mom"
+    garmin: ["Mom@Example.com", "+47 911 11 111"]
+    whatsapp: ["+47 911 11 111", "120363012345678901@g.us"]
+`), 0o600))
+	cfg, err := Load(path)
+	require.NoError(t, err)
+	require.NoError(t, cfg.Validate())
+	assert.Equal(t, Route{Name: "Mom", Garmin: []string{"mom@example.com", "+4791111111"},
+		WhatsApp: []string{"4791111111@c.us", "120363012345678901@g.us"}}, cfg.Routes[0])
+	assert.True(t, cfg.Forwarding.MarkSatellite, "defaults survive a partial file")
 }

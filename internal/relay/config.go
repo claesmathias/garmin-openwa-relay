@@ -2,6 +2,8 @@ package relay
 
 import (
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,10 +17,12 @@ type Config struct {
 	Garmin     GarminConfig     `yaml:"garmin"`
 	OpenWA     OpenWAConfig     `yaml:"openwa"`
 	Mappings   []Mapping        `yaml:"mappings"`
+	Routes     []Route          `yaml:"routes"`
 	Fallback   FallbackConfig   `yaml:"fallback"`
 	Forwarding ForwardingConfig `yaml:"forwarding"`
 	Alerts     AlertsConfig     `yaml:"alerts"`
 	Log        LogConfig        `yaml:"log"`
+	Admin      AdminConfig      `yaml:"admin"`
 }
 
 // GarminConfig holds Garmin Messenger credentials and session storage.
@@ -44,6 +48,68 @@ type OpenWAConfig struct {
 	MaxMediaMB int `yaml:"max_media_mb"`
 	// Webhook is where OpenWA delivers incoming messages.
 	Webhook WebhookConfig `yaml:"webhook"`
+	// Headers are extra HTTP headers sent with every request to the gateway,
+	// e.g. a Cloudflare Access service token (CF-Access-Client-Id and
+	// CF-Access-Client-Secret) or a token for another auth proxy.
+	Headers []Header `yaml:"headers"`
+}
+
+// Header is one extra HTTP header.
+type Header struct {
+	Name  string `yaml:"name" json:"name"`
+	Value string `yaml:"value" json:"value"`
+}
+
+// headerNameRe matches an HTTP header name (an RFC 9110 token).
+var headerNameRe = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+
+// requestReserved are headers the relay's HTTP client sets itself.
+func requestReserved(canon string) bool {
+	switch canon {
+	case "Host", "Content-Length", "Content-Type", "Transfer-Encoding", "Connection":
+		return true
+	}
+	return false
+}
+
+// webhookReserved are headers OpenWA drops from a webhook's custom headers.
+func webhookReserved(canon string) bool {
+	switch canon {
+	case "Content-Type", "User-Agent", "Connection", "Content-Length", "Expect",
+		"Keep-Alive", "Te", "Trailer", "Transfer-Encoding", "Upgrade":
+		return true
+	}
+	return strings.HasPrefix(canon, "X-Openwa-")
+}
+
+func trimHeaders(hs []Header) {
+	for i := range hs {
+		hs[i].Name = strings.TrimSpace(hs[i].Name)
+		hs[i].Value = strings.TrimSpace(hs[i].Value)
+	}
+}
+
+// validateHeaders checks a header list; reserved names the sender sets
+// itself.
+func validateHeaders(field string, hs []Header, reserved func(string) bool) error {
+	seen := map[string]bool{}
+	for _, h := range hs {
+		canon := http.CanonicalHeaderKey(h.Name)
+		switch {
+		case !headerNameRe.MatchString(h.Name):
+			return fmt.Errorf("%s: %q is not a valid header name", field, h.Name)
+		case reserved(canon):
+			return fmt.Errorf("%s: %s cannot be configured", field, canon)
+		case seen[canon]:
+			return fmt.Errorf("%s: %s is listed twice", field, canon)
+		case h.Value == "":
+			return fmt.Errorf("%s: %s needs a value", field, canon)
+		case strings.ContainsAny(h.Value, "\r\n\x00"):
+			return fmt.Errorf("%s: the value of %s contains a line break", field, canon)
+		}
+		seen[canon] = true
+	}
+	return nil
 }
 
 // WebhookConfig configures the relay's webhook receiver.
@@ -60,6 +126,10 @@ type WebhookConfig struct {
 	// Register makes the relay create or update its webhook in OpenWA at
 	// startup, filtered to the configured chats. Defaults to true.
 	Register bool `yaml:"register"`
+	// Headers are extra HTTP headers OpenWA sends with each delivery, e.g.
+	// for an auth proxy in front of the relay. They are set when the relay
+	// registers the webhook.
+	Headers []Header `yaml:"headers"`
 }
 
 // Mapping pairs one Garmin sender with one WhatsApp chat. Traffic flows both
@@ -67,12 +137,25 @@ type WebhookConfig struct {
 // to the Garmin sender.
 type Mapping struct {
 	// Name labels the Garmin side in WhatsApp, e.g. "Dad (inReach)".
-	Name string `yaml:"name"`
-	// Garmin is the sender address as Garmin reports it: an E.164 phone number
-	// for app users, or the inReach address/IMEI for devices.
-	Garmin string `yaml:"garmin"`
+	Name string `yaml:"name" json:"name"`
+	// Garmin is the sender's address: an E.164 phone number or an e-mail
+	// address. Garmin may report senders by the user ID it derives from the
+	// address; both forms match.
+	Garmin string `yaml:"garmin" json:"garmin"`
 	// WhatsApp is the chat ID: "<digits>@c.us" for a person, "<id>@g.us" for a group.
-	WhatsApp string `yaml:"whatsapp"`
+	WhatsApp string `yaml:"whatsapp" json:"whatsapp"`
+}
+
+// Route sends Garmin messages by recipient: a message the inReach user sends
+// to the relay and also to one of the Garmin addresses is posted in every
+// WhatsApp chat of the route. Replies in those chats go back to the sender.
+type Route struct {
+	// Name describes the route in logs, e.g. "Mom".
+	Name string `yaml:"name" json:"name"`
+	// Garmin lists recipient addresses: phone numbers or e-mail addresses.
+	Garmin []string `yaml:"garmin" json:"garmin"`
+	// WhatsApp lists chats to post in: chat IDs, or phone numbers (turned into "<digits>@c.us").
+	WhatsApp []string `yaml:"whatsapp" json:"whatsapp"`
 }
 
 // FallbackConfig is an optional catch-all chat for Garmin senders with no mapping.
@@ -93,6 +176,9 @@ type ForwardingConfig struct {
 	// PrefixSenderName adds "Name: " to WhatsApp→Garmin text coming from a
 	// group chat, so the inReach user can tell participants apart. Defaults to true.
 	PrefixSenderName bool `yaml:"prefix_sender_name"`
+	// MarkSatellite starts Garmin messages that were sent over satellite (not
+	// over the internet) with 🛰️. Defaults to true.
+	MarkSatellite bool `yaml:"mark_satellite"`
 }
 
 // LogConfig controls logging output.
@@ -109,6 +195,29 @@ type AlertsConfig struct {
 	WhatsApp string `yaml:"whatsapp"`
 	// CooldownMinutes is the minimum time between repeated alerts of the same type.
 	CooldownMinutes int `yaml:"cooldown_minutes"`
+}
+
+// AdminConfig enables the web admin page (status, config, Garmin login).
+type AdminConfig struct {
+	// Listen is the address the admin page binds, e.g. "127.0.0.1:8091".
+	// Empty disables it.
+	Listen string `yaml:"listen"`
+	// Password protects the page (HTTP basic auth, any user name). Required
+	// unless Listen is a loopback address.
+	Password string `yaml:"password"`
+}
+
+// IsLoopbackListen reports whether a listen address only accepts local connections.
+func IsLoopbackListen(listen string) bool {
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 var chatIDRegexp = regexp.MustCompile(`^(\d+(-\d+)?@(c|g)\.us|\d+@lid)$`)
@@ -128,6 +237,7 @@ func DefaultConfig() Config {
 			ForwardLocation:  true,
 			ReplyWindowDays:  7,
 			PrefixSenderName: true,
+			MarkSatellite:    true,
 		},
 		Alerts: AlertsConfig{CooldownMinutes: 30},
 		Log:    LogConfig{Level: "info"},
@@ -158,6 +268,8 @@ func (c *Config) normalize() {
 	c.OpenWA.URL = strings.TrimRight(strings.TrimSpace(c.OpenWA.URL), "/")
 	c.OpenWA.Session = strings.TrimSpace(c.OpenWA.Session)
 	c.OpenWA.Webhook.URL = strings.TrimSpace(c.OpenWA.Webhook.URL)
+	trimHeaders(c.OpenWA.Headers)
+	trimHeaders(c.OpenWA.Webhook.Headers)
 	if c.OpenWA.Webhook.Path == "" {
 		c.OpenWA.Webhook.Path = "/webhooks/openwa"
 	}
@@ -166,10 +278,19 @@ func (c *Config) normalize() {
 	}
 	for i := range c.Mappings {
 		c.Mappings[i].Garmin = normalizeGarminAddr(c.Mappings[i].Garmin)
-		c.Mappings[i].WhatsApp = strings.TrimSpace(c.Mappings[i].WhatsApp)
+		c.Mappings[i].WhatsApp = normalizeChatID(c.Mappings[i].WhatsApp)
+	}
+	for i := range c.Routes {
+		for j, a := range c.Routes[i].Garmin {
+			c.Routes[i].Garmin[j] = normalizeGarminAddr(a)
+		}
+		for j, w := range c.Routes[i].WhatsApp {
+			c.Routes[i].WhatsApp[j] = normalizeChatID(w)
+		}
 	}
 	c.Fallback.WhatsApp = strings.TrimSpace(c.Fallback.WhatsApp)
 	c.Alerts.WhatsApp = strings.TrimSpace(c.Alerts.WhatsApp)
+	c.Admin.Listen = strings.TrimSpace(c.Admin.Listen)
 }
 
 // Validate checks that required config fields are present and consistent.
@@ -183,6 +304,15 @@ func (c *Config) Validate() error {
 	if c.OpenWA.Session == "" {
 		return fmt.Errorf("openwa.session is required (the session name or ID in OpenWA)")
 	}
+	if err := validateHeaders("openwa.headers", c.OpenWA.Headers, requestReserved); err != nil {
+		return err
+	}
+	if err := validateHeaders("openwa.webhook.headers", c.OpenWA.Webhook.Headers, webhookReserved); err != nil {
+		return err
+	}
+	if len(c.OpenWA.Webhook.Headers) > 0 && !c.OpenWA.Webhook.Register {
+		return fmt.Errorf("openwa.webhook.headers are set when the relay registers the webhook: turn on openwa.webhook.register, or set them in OpenWA")
+	}
 	if wh := c.OpenWA.Webhook; wh.Listen == "" {
 		return fmt.Errorf("openwa.webhook.listen is required")
 	} else if len(wh.Secret) < 16 {
@@ -190,8 +320,35 @@ func (c *Config) Validate() error {
 	} else if wh.Register && wh.URL == "" {
 		return fmt.Errorf("openwa.webhook.url is required when openwa.webhook.register is true")
 	}
-	if len(c.Mappings) == 0 && c.Fallback.WhatsApp == "" {
-		return fmt.Errorf("configure at least one entry in mappings, or fallback.whatsapp")
+	if len(c.Mappings) == 0 && len(c.Routes) == 0 && c.Fallback.WhatsApp == "" {
+		return fmt.Errorf("configure at least one entry in mappings or routes, or fallback.whatsapp")
+	}
+	mappedChats := map[string]bool{c.Fallback.WhatsApp: c.Fallback.WhatsApp != ""}
+	for _, m := range c.Mappings {
+		mappedChats[m.WhatsApp] = true
+	}
+	for i, rt := range c.Routes {
+		if len(rt.Garmin) == 0 {
+			return fmt.Errorf("routes[%d] (%s) needs at least one garmin address", i, rt.Name)
+		}
+		if len(rt.WhatsApp) == 0 {
+			return fmt.Errorf("routes[%d] (%s) needs at least one whatsapp chat", i, rt.Name)
+		}
+		for _, a := range rt.Garmin {
+			if a == "" {
+				return fmt.Errorf("routes[%d] (%s) has an empty garmin address", i, rt.Name)
+			}
+		}
+		for _, w := range rt.WhatsApp {
+			if !chatIDRegexp.MatchString(w) {
+				return fmt.Errorf("routes[%d] (%s): whatsapp %q is not a chat ID or phone number", i, rt.Name, w)
+			}
+			// A chat answers either one mapped Garmin user or the senders of
+			// its route; it cannot do both.
+			if mappedChats[w] {
+				return fmt.Errorf("routes[%d] (%s): chat %s is also a mapping or the fallback chat", i, rt.Name, w)
+			}
+		}
 	}
 	seen := map[string]bool{}
 	for i, m := range c.Mappings {
@@ -212,7 +369,27 @@ func (c *Config) Validate() error {
 	if id := c.Alerts.WhatsApp; id != "" && !chatIDRegexp.MatchString(id) {
 		return fmt.Errorf("alerts.whatsapp %q is not a chat ID", id)
 	}
+	if a := c.Admin; a.Listen != "" {
+		if _, _, err := net.SplitHostPort(a.Listen); err != nil {
+			return fmt.Errorf("admin.listen %q is not a host:port address", a.Listen)
+		}
+		if !IsLoopbackListen(a.Listen) && len(a.Password) < 8 {
+			return fmt.Errorf("admin.password (8+ characters) is required when admin.listen is not a loopback address")
+		}
+	}
 	return nil
+}
+
+var phoneLike = regexp.MustCompile(`^\+?[0-9][0-9 ()-]{5,}$`)
+
+// normalizeChatID accepts a WhatsApp chat ID, or a phone number with or
+// without "+", spaces and dashes, which becomes "<digits>@c.us".
+func normalizeChatID(s string) string {
+	s = strings.TrimSpace(s)
+	if phoneLike.MatchString(s) {
+		return strings.NewReplacer("+", "", " ", "", "-", "", "(", "", ")", "").Replace(s) + "@c.us"
+	}
+	return s
 }
 
 // normalizeGarminAddr makes Garmin addresses comparable: phone numbers lose
@@ -274,6 +451,18 @@ openwa:
     secret: "replace-with-a-long-random-secret"
     # Create/update the webhook in OpenWA at startup, filtered to the chats below.
     register: true
+    # Optional: extra HTTP headers OpenWA sends with each delivery, e.g. when
+    # the relay is behind an auth proxy.
+    # headers:
+    #   - name: "CF-Access-Client-Id"
+    #     value: "..."
+  # Optional: extra HTTP headers sent with every request to the gateway, e.g. a
+  # Cloudflare Access service token when the gateway is published behind it.
+  # headers:
+  #   - name: "CF-Access-Client-Id"
+  #     value: "xxxxxxxx.access"
+  #   - name: "CF-Access-Client-Secret"
+  #     value: "..."
 
 # One entry per Garmin sender. Messages flow both ways between the pair.
 #   garmin:   the sender as Garmin reports it (phone for app users, inReach address for devices)
@@ -310,4 +499,12 @@ log:
 # alerts:
 #   whatsapp: "4791234567@c.us"
 #   cooldown_minutes: 30
+
+# Optional: web admin page with connection status, config editor, Garmin login
+# and test messages. Off while listen is empty. In Docker use ":8091" and publish
+# it on the host's loopback only (ports: "127.0.0.1:8091:8091").
+# admin:
+#   listen: "127.0.0.1:8091"
+#   # HTTP basic auth password (any user name); required unless listen is loopback.
+#   password: "replace-with-a-long-password"
 `

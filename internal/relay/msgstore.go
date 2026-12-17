@@ -73,6 +73,23 @@ func (s *MsgStore) Lookup(stanza string) (Forwarded, bool) {
 	return f, true
 }
 
+// Latest returns the most recent record for a chat within the window.
+func (s *MsgStore) Latest(chat string) (Forwarded, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var best Forwarded
+	found := false
+	for _, f := range s.messages {
+		if f.ChatID != chat || time.Since(f.SentAt) > s.window {
+			continue
+		}
+		if !found || f.SentAt.After(best.SentAt) {
+			best, found = f, true
+		}
+	}
+	return best, found
+}
+
 func (s *MsgStore) load() error {
 	data, err := os.ReadFile(s.path)
 	if os.IsNotExist(err) {

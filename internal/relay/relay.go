@@ -23,6 +23,7 @@ type garminAPI interface {
 	SendMediaMessage(ctx context.Context, to []string, body string, fileData []byte, mediaType gm.MediaType, opts ...gm.SendMessageOption) (*gm.SendMessageV2Response, error)
 	DownloadMedia(ctx context.Context, msgUUID, mediaID, messageID, conversationID uuid.UUID, mediaType gm.MediaType) ([]byte, error)
 	GetConversationDetail(ctx context.Context, conversationID uuid.UUID, opts ...gm.GetConversationDetailOption) (*gm.ConversationDetailModel, error)
+	GetConversationMembers(ctx context.Context, conversationID uuid.UUID) ([]gm.UserInfoModel, error)
 }
 
 // whatsApp is the part of *OpenWA the relay uses (an interface for tests).
@@ -50,15 +51,24 @@ type Relay struct {
 	markDelivered func(conversationID, messageID uuid.UUID)
 
 	store    *MsgStore
-	byGarmin map[string]Mapping   // normalized Garmin address -> mapping
+	byGarmin map[string]Mapping   // garminKeys of each mapping's address -> mapping
 	byChat   map[string][]Mapping // WhatsApp chat ID -> mappings
-	ownAddr  string               // normalized garmin.phone
+	own      map[string]bool      // garminKeys of garmin.phone
+
+	byRecipient map[string][]int // garminKeys of route addresses -> indexes into cfg.Routes
+	routeChats  map[string]bool  // WhatsApp chats that belong to a route
+
+	addrMu  sync.Mutex
+	addrs   map[string]string                // Hermes user ID -> address, from conversation members
+	members map[uuid.UUID][]gm.UserInfoModel // conversation members (fixed per conversation)
 
 	garminQ chan gm.MessageModel
 	waQ     chan *WAMessage
 	seen    *seenSet
 	httpSrv *http.Server
 	health  *health
+	stats   *stats
+	started time.Time
 }
 
 // New creates a Relay. Call Resume, then Run.
@@ -94,17 +104,165 @@ func newRelay(cfg *Config, log *slog.Logger, garmin garminAPI, wa whatsApp, stor
 		store:         store,
 		byGarmin:      map[string]Mapping{},
 		byChat:        map[string][]Mapping{},
-		ownAddr:       normalizeGarminAddr(cfg.Garmin.Phone),
+		own:           map[string]bool{},
+		byRecipient:   map[string][]int{},
+		routeChats:    map[string]bool{},
+		addrs:         map[string]string{},
+		members:       map[uuid.UUID][]gm.UserInfoModel{},
 		garminQ:       make(chan gm.MessageModel, 100),
 		waQ:           make(chan *WAMessage, 100),
 		seen:          newSeenSet(24 * time.Hour),
 		health:        newHealth(nil),
+		stats:         &stats{},
+		started:       time.Now(),
 	}
 	for _, m := range cfg.Mappings {
-		r.byGarmin[m.Garmin] = m
+		for _, k := range garminKeys(m.Garmin) {
+			r.byGarmin[k] = m
+		}
 		r.byChat[m.WhatsApp] = append(r.byChat[m.WhatsApp], m)
 	}
+	for _, k := range garminKeys(cfg.Garmin.Phone) {
+		r.own[k] = true
+	}
+	for i, rt := range cfg.Routes {
+		for _, a := range rt.Garmin {
+			for _, k := range garminKeys(a) {
+				if !slices.Contains(r.byRecipient[k], i) {
+					r.byRecipient[k] = append(r.byRecipient[k], i)
+				}
+			}
+		}
+		for _, w := range rt.WhatsApp {
+			r.routeChats[w] = true
+		}
+	}
 	return r
+}
+
+// garminKeys returns the forms a Garmin address can take as a message sender:
+// the normalized address itself, and the Hermes user ID Garmin derives from
+// it (UUID v5), which is what message history reports in "from".
+func garminKeys(addr string) []string {
+	n := normalizeGarminAddr(addr)
+	if n == "" {
+		return nil
+	}
+	return []string{n, strings.ToLower(gm.PhoneToHermesUserID(n))}
+}
+
+// membersOf returns a conversation's members, cached: a Garmin conversation
+// is defined by its member set, so members never change.
+func (r *Relay) membersOf(ctx context.Context, conv uuid.UUID) ([]gm.UserInfoModel, error) {
+	r.addrMu.Lock()
+	m, ok := r.members[conv]
+	r.addrMu.Unlock()
+	if ok {
+		return m, nil
+	}
+	m, err := r.garmin.GetConversationMembers(ctx, conv)
+	if err != nil {
+		return nil, err
+	}
+	r.addrMu.Lock()
+	defer r.addrMu.Unlock()
+	r.members[conv] = m
+	for _, u := range m {
+		if u.UserIdentifier != nil && u.Address != nil && *u.Address != "" {
+			r.addrs[strings.ToLower(*u.UserIdentifier)] = *u.Address
+		}
+	}
+	return m, nil
+}
+
+// senderAddress returns a readable, sendable address for a Garmin sender.
+// When Garmin reports the sender as a user ID, it is looked up in the
+// conversation's members; if that fails the ID is returned unchanged.
+func (r *Relay) senderAddress(ctx context.Context, conv uuid.UUID, from string) string {
+	id, err := uuid.Parse(from)
+	if err != nil {
+		return from
+	}
+	key := strings.ToLower(id.String())
+	r.addrMu.Lock()
+	addr, ok := r.addrs[key]
+	r.addrMu.Unlock()
+	if ok {
+		return addr
+	}
+	if _, err := r.membersOf(ctx, conv); err != nil {
+		r.log.Debug("Could not resolve Garmin sender", "from", from, "error", err)
+		return from
+	}
+	r.addrMu.Lock()
+	defer r.addrMu.Unlock()
+	if addr, ok := r.addrs[key]; ok {
+		return addr
+	}
+	return from
+}
+
+// routeChatsFor returns the WhatsApp chats of the routes whose addresses the
+// message was also sent to, in config order and without duplicates, and the
+// names of those routes. The sender and the relay's own account are not
+// recipients.
+func (r *Relay) routeChatsFor(ctx context.Context, msg gm.MessageModel, from string) (chats, names []string) {
+	if len(r.cfg.Routes) == 0 {
+		return nil, nil
+	}
+	recipients := append([]string(nil), msg.To...)
+	if len(recipients) == 0 {
+		members, err := r.membersOf(ctx, msg.ConversationID)
+		if err != nil {
+			r.log.Warn("Could not read conversation members for routing", "conversation", msg.ConversationID, "error", err)
+			return nil, nil
+		}
+		for _, m := range members {
+			switch {
+			case m.Address != nil && *m.Address != "":
+				recipients = append(recipients, *m.Address)
+			case m.UserIdentifier != nil:
+				recipients = append(recipients, *m.UserIdentifier)
+			}
+		}
+	}
+	sender := map[string]bool{}
+	for _, k := range garminKeys(from) {
+		sender[k] = true
+	}
+	var hit []int
+	for _, rcpt := range recipients {
+		key := normalizeGarminAddr(rcpt)
+		if r.own[key] || sender[key] {
+			continue
+		}
+		// A user ID matches through the address it was derived from.
+		for _, i := range r.byRecipient[key] {
+			if !slices.Contains(hit, i) {
+				hit = append(hit, i)
+			}
+		}
+	}
+	slices.Sort(hit)
+	for _, i := range hit {
+		rt := r.cfg.Routes[i]
+		names = append(names, firstNonEmpty(rt.Name, strings.Join(rt.Garmin, ", ")))
+		for _, w := range rt.WhatsApp {
+			if !slices.Contains(chats, w) {
+				chats = append(chats, w)
+			}
+		}
+	}
+	return chats, names
+}
+
+// senderLabel names a Garmin sender in a shared chat: the name of the
+// sender's mapping if there is one, else its address.
+func (r *Relay) senderLabel(from string) string {
+	if m, ok := r.byGarmin[normalizeGarminAddr(from)]; ok && m.Name != "" {
+		return m.Name
+	}
+	return from
 }
 
 // Resume loads the saved Garmin session from disk.
@@ -134,7 +292,7 @@ func (r *Relay) Run(ctx context.Context) error {
 		return err
 	}
 	if wh := r.cfg.OpenWA.Webhook; wh.Register {
-		id, created, err := r.ow.EnsureWebhook(ctx, wh.URL, wh.Secret, r.inboundChats())
+		id, created, err := r.ow.EnsureWebhook(ctx, wh.URL, wh.Secret, r.inboundChats(), wh.Headers)
 		if err != nil {
 			return fmt.Errorf("registering the webhook in OpenWA: %w", err)
 		}
@@ -177,7 +335,7 @@ func (r *Relay) Run(ctx context.Context) error {
 	})
 	r.sr.OnError(func(err error) { r.log.Error("SignalR error", "error", err) })
 
-	r.log.Info("Relaying", "mappings", len(r.cfg.Mappings), "fallback", r.cfg.Fallback.WhatsApp != "")
+	r.log.Info("Relaying", "mappings", len(r.cfg.Mappings), "routes", len(r.cfg.Routes), "fallback", r.cfg.Fallback.WhatsApp != "")
 	if err := r.sr.Start(ctx); err != nil && ctx.Err() == nil {
 		return fmt.Errorf("SignalR: %w", err)
 	}
@@ -236,6 +394,9 @@ func (r *Relay) inboundChats() []string {
 	}
 	if fb := r.cfg.Fallback.WhatsApp; fb != "" && len(r.byChat[fb]) == 0 {
 		chats = append(chats, fb)
+	}
+	for chat := range r.routeChats {
+		chats = append(chats, chat)
 	}
 	slices.Sort(chats)
 	return chats
@@ -303,18 +464,49 @@ func (r *Relay) handleGarminMessage(ctx context.Context, msg gm.MessageModel) {
 		log.Debug("Skipping Garmin reaction")
 		return
 	}
-	if normalizeGarminAddr(from) == r.ownAddr {
+	if r.own[normalizeGarminAddr(from)] {
 		log.Debug("Skipping message sent by the relay's own Garmin account")
 		return
 	}
 
-	chat, label := r.chatForGarmin(from)
-	if chat == "" {
-		log.Warn("No mapping or fallback for Garmin sender — dropping")
+	// Garmin may report the sender as a user ID. Labels and reply recipients
+	// need the address it stands for; mappings match either form.
+	if addr := r.senderAddress(ctx, msg.ConversationID, from); addr != from {
+		log = log.With("address", addr)
+		from = addr
+	}
+	type target struct{ chat, label string }
+	var targets []target
+	if chats, names := r.routeChatsFor(ctx, msg, from); len(chats) > 0 {
+		log = log.With("routes", names)
+		for _, c := range chats {
+			targets = append(targets, target{c, r.senderLabel(from)})
+		}
+	} else if chat, label := r.chatForGarmin(from); chat != "" {
+		targets = append(targets, target{chat, label})
+	}
+	if len(targets) == 0 {
+		log.Warn("No route, mapping or fallback for Garmin message — dropping")
 		return
 	}
-	log = log.With("chat", chat)
 
+	delivered := false
+	for _, t := range targets {
+		if r.postGarminMessage(ctx, log.With("chat", t.chat), msg, from, t.chat, t.label) {
+			delivered = true
+		}
+	}
+	r.stats.garminToWA(delivered)
+	if !delivered {
+		log.Warn("Nothing was delivered to WhatsApp")
+		return
+	}
+	r.markDelivered(msg.ConversationID, msg.MessageID)
+}
+
+// postGarminMessage posts one Garmin message in one WhatsApp chat and records
+// it for reply routing. It reports whether anything was posted.
+func (r *Relay) postGarminMessage(ctx context.Context, log *slog.Logger, msg gm.MessageModel, from, chat, label string) bool {
 	text := r.formatGarminText(msg)
 	if label != "" {
 		if text == "" {
@@ -350,10 +542,6 @@ func (r *Relay) handleGarminMessage(ctx context.Context, msg gm.MessageModel) {
 		}
 	}
 
-	if len(sentIDs) == 0 {
-		log.Warn("Nothing was delivered to WhatsApp")
-		return
-	}
 	for _, id := range sentIDs {
 		if err := r.store.Add(Forwarded{
 			Stanza:         stanzaID(id),
@@ -365,8 +553,10 @@ func (r *Relay) handleGarminMessage(ctx context.Context, msg gm.MessageModel) {
 			log.Warn("Could not record forwarded message", "error", err)
 		}
 	}
-	r.markDelivered(msg.ConversationID, msg.MessageID)
-	log.Info("Forwarded Garmin message to WhatsApp", "parts", len(sentIDs))
+	if len(sentIDs) > 0 {
+		log.Info("Forwarded Garmin message to WhatsApp", "parts", len(sentIDs))
+	}
+	return len(sentIDs) > 0
 }
 
 // chatForGarmin returns the WhatsApp chat for a Garmin sender and, when the
@@ -413,6 +603,9 @@ func (r *Relay) formatGarminText(msg gm.MessageModel) string {
 		if u := derefStr(msg.LiveTrackUrl); u != "" {
 			lines = append(lines, "🛰️ LiveTrack: "+u)
 		}
+	}
+	if r.cfg.Forwarding.MarkSatellite && msg.SentVia != nil && *msg.SentVia == gm.SentViaSatellite && len(lines) > 0 {
+		lines[0] = "🛰️ " + lines[0]
 	}
 	return strings.Join(lines, "\n")
 }
@@ -520,17 +713,21 @@ func (r *Relay) handleWAMessage(ctx context.Context, m *WAMessage) {
 	err := r.sendToGarmin(ctx, []string{target}, m)
 	switch {
 	case errors.Is(err, errUnsupported):
+		r.stats.waToGarmin(false)
 		r.notify(ctx, chat, fmt.Sprintf("%s messages can't be sent to Garmin; only text, photos, voice notes and locations are relayed.", m.Type))
 	case err != nil:
+		r.stats.waToGarmin(false)
 		log.Error("Sending to Garmin failed", "error", err)
 		r.notify(ctx, chat, "Could not deliver to Garmin: "+err.Error())
 	default:
+		r.stats.waToGarmin(true)
 		log.Info("Forwarded WhatsApp message to Garmin")
 	}
 }
 
 // routeWA picks the Garmin recipient for a WhatsApp message. A quoted reply to
-// a forwarded message wins; otherwise the chat's single mapping is used. When
+// a forwarded message wins; otherwise a route chat answers the latest Garmin
+// sender posted in it, and a mapped chat its single mapping. When
 // the chat is ambiguous (fallback, or shared by several mappings) hint tells
 // the user to quote. Chats the relay doesn't know return no target and no hint.
 func (r *Relay) routeWA(m *WAMessage) (target, hint string) {
@@ -539,6 +736,13 @@ func (r *Relay) routeWA(m *WAMessage) (target, hint string) {
 		if f, ok := r.store.Lookup(stanza); ok && f.ChatID == chat {
 			return f.GarminFrom, ""
 		}
+	}
+	if r.routeChats[chat] {
+		// Route chats answer whoever last wrote into them from Garmin.
+		if f, ok := r.store.Latest(chat); ok {
+			return f.GarminFrom, ""
+		}
+		return "", "There is no recent Garmin message in this chat to reply to."
 	}
 	mappings := r.byChat[chat]
 	if len(mappings) == 1 {
@@ -553,7 +757,9 @@ func (r *Relay) routeWA(m *WAMessage) (target, hint string) {
 func (r *Relay) sendToGarmin(ctx context.Context, to []string, m *WAMessage) error {
 	text := m.Text()
 	prefix := func(s string) string {
-		if !r.cfg.Forwarding.PrefixSenderName || !m.IsGroupChat() {
+		// Group chats and route chats are shared, so the Garmin user needs
+		// to know who wrote.
+		if !r.cfg.Forwarding.PrefixSenderName || (!m.IsGroupChat() && !r.routeChats[m.Chat()]) {
 			return s
 		}
 		if s == "" {
