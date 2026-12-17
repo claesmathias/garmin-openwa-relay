@@ -2,6 +2,15 @@
 
 All notable changes to this project. Versions follow [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Tests
+
+- Photos and voice notes are tested end to end in both directions: AVIF to JPEG with the
+  caption, JPEG to AVIF scaled to 1920 px, voice to Ogg Opus with its duration, plus failed
+  downloads and conversions. Videos, documents and stickers are covered too.
+- CI installs ffmpeg, and the media tests fail in CI instead of being skipped without it.
+
 ## [0.4.0] - 2026-12-17
 
 ### Added

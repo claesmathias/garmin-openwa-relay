@@ -25,12 +25,22 @@ type sentGarmin struct {
 	Body string
 }
 
+type sentGarminMedia struct {
+	To   []string
+	Body string
+	Data []byte
+	Type gm.MediaType
+	Opts int
+}
+
 type fakeGarmin struct {
-	mu      sync.Mutex
-	sent    []sentGarmin
-	err     error
-	members []gm.UserInfoModel
-	lookups int
+	mu        sync.Mutex
+	sent      []sentGarmin
+	sentMedia []sentGarminMedia
+	err       error
+	members   []gm.UserInfoModel
+	lookups   int
+	media     []byte // returned by DownloadMedia
 }
 
 func (f *fakeGarmin) SendMessage(_ context.Context, to []string, body string, _ ...gm.SendMessageOption) (*gm.SendMessageV2Response, error) {
@@ -43,12 +53,22 @@ func (f *fakeGarmin) SendMessage(_ context.Context, to []string, body string, _ 
 	return &gm.SendMessageV2Response{}, nil
 }
 
-func (f *fakeGarmin) SendMediaMessage(ctx context.Context, to []string, body string, _ []byte, _ gm.MediaType, opts ...gm.SendMessageOption) (*gm.SendMessageV2Response, error) {
+func (f *fakeGarmin) SendMediaMessage(ctx context.Context, to []string, body string, data []byte, mt gm.MediaType, opts ...gm.SendMessageOption) (*gm.SendMessageV2Response, error) {
+	f.mu.Lock()
+	if f.err == nil {
+		f.sentMedia = append(f.sentMedia, sentGarminMedia{To: to, Body: body, Data: data, Type: mt, Opts: len(opts)})
+	}
+	f.mu.Unlock()
 	return f.SendMessage(ctx, to, body, opts...)
 }
 
 func (f *fakeGarmin) DownloadMedia(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID, gm.MediaType) ([]byte, error) {
-	return nil, fmt.Errorf("not in test")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.media == nil {
+		return nil, fmt.Errorf("not in test")
+	}
+	return f.media, nil
 }
 
 func (f *fakeGarmin) GetConversationDetail(context.Context, uuid.UUID, ...gm.GetConversationDetailOption) (*gm.ConversationDetailModel, error) {
@@ -69,12 +89,22 @@ type sentWA struct {
 	To, Text string
 }
 
+type sentImage struct {
+	To, Mime, Filename, Caption string
+	Data                        []byte
+}
+
 type fakeWA struct {
 	mu        sync.Mutex
 	n         int
 	sent      []sentWA
+	images    []sentImage
+	voices    [][]byte
 	media     []byte // returned by DownloadMedia
 	downloads int
+	// noCaption makes SendImage fail when a caption is given, like a
+	// gateway that does not take one.
+	noCaption bool
 }
 
 func (f *fakeWA) SendText(_ context.Context, to, content string) (string, error) {
@@ -85,11 +115,21 @@ func (f *fakeWA) SendText(_ context.Context, to, content string) (string, error)
 	return fmt.Sprintf("STANZA%d", f.n), nil // Baileys sessions return the bare stanza ID
 }
 
-func (f *fakeWA) SendImage(ctx context.Context, to string, _ []byte, _, _, caption string) (string, error) {
+func (f *fakeWA) SendImage(ctx context.Context, to string, data []byte, mime, filename, caption string) (string, error) {
+	f.mu.Lock()
+	if f.noCaption && caption != "" {
+		f.mu.Unlock()
+		return "", fmt.Errorf("caption not supported")
+	}
+	f.images = append(f.images, sentImage{To: to, Mime: mime, Filename: filename, Caption: caption, Data: data})
+	f.mu.Unlock()
 	return f.SendText(ctx, to, "[image] "+caption)
 }
 
-func (f *fakeWA) SendVoiceNote(ctx context.Context, to string, _ []byte, _ string) (string, error) {
+func (f *fakeWA) SendVoiceNote(ctx context.Context, to string, data []byte, _ string) (string, error) {
+	f.mu.Lock()
+	f.voices = append(f.voices, data)
+	f.mu.Unlock()
 	return f.SendText(ctx, to, "[voice]")
 }
 

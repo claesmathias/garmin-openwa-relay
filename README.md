@@ -314,6 +314,9 @@ Limitations:
 go test ./...                                   # unit tests, no network
 ```
 
+The image and voice tests need ffmpeg with an AV1 encoder; without it they are skipped
+locally (and fail in CI, where `CI` is set).
+
 Live tests run against real services and are behind the `live` build tag. Each one skips
 unless its environment variables are set.
 

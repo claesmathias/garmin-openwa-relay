@@ -26,6 +26,13 @@ jobs:
       - name: Generate protobuf
         run: cd internal/hermes && bash proto/generate.sh
 
+      - name: Install ffmpeg
+        # The media tests convert real images and audio (AV1/AVIF, Opus).
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          ffmpeg -hide_banner -encoders | grep -E "libaom-av1|libsvtav1"
+
       - name: Run tests
         run: go test ./...
 

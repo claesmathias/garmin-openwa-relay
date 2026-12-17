@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"context"
+	"os"
 	"os/exec"
 	"testing"
 
@@ -10,9 +11,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// requireFFmpeg skips a test that needs ffmpeg when it is not installed,
+// except in CI, where the media tests must run.
 func requireFFmpeg(t *testing.T) {
 	t.Helper()
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal("ffmpeg is required in CI: install it before running the tests")
+		}
 		t.Skip("ffmpeg not installed")
 	}
 }
