@@ -1,4 +1,6 @@
 :root {
+  /* Label column of every label: value list (cards, and tables stacked on a phone). */
+  --label-w: 134px;
   --bg: #f6f7f5;
   --surface: #ffffff;
   --surface-2: #f0f2ef;
@@ -91,7 +93,9 @@ main { max-width: 1100px; margin: 0 auto; padding: 20px 24px 96px; }
 .card-head .hint { margin: 0; }
 .hint { color: var(--muted); font-size: 12.5px; margin: 0 0 8px; }
 
-dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; margin: 0; align-items: baseline; }
+/* One label width for every card, so values line up across cards (stacked on a
+   phone, side by side on a desktop). Longer labels wrap. */
+dl { display: grid; grid-template-columns: var(--label-w) minmax(0, 1fr); gap: 6px 14px; margin: 0; align-items: baseline; }
 dt { color: var(--muted); }
 dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 
@@ -218,7 +222,7 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid color-mix(i
   .table.cards tr { padding: 10px 0; border-bottom: 1px solid var(--border); }
   .table.cards tr:last-child { border-bottom: 0; }
   .table.cards td {
-    display: grid; grid-template-columns: 76px 1fr; gap: 14px; align-items: baseline;
+    display: grid; grid-template-columns: var(--label-w) minmax(0, 1fr); gap: 14px; align-items: baseline;
     padding: 2px 0; border: 0; text-align: left; white-space: normal;
   }
   .table.cards td::before { content: attr(data-label); color: var(--muted); font-family: system-ui, -apple-system, sans-serif; font-size: 14px; }
