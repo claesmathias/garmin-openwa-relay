@@ -4,6 +4,13 @@ All notable changes to this project. Versions follow [semantic versioning](https
 
 ## [Unreleased]
 
+### Added
+
+- `admin.disable_auth` turns the admin page's basic auth off, for a page behind a proxy that
+  authenticates. `admin.allowed_hosts` lists the host names it then answers to (besides
+  `localhost`), against DNS rebinding; it is required with `disable_auth` on a non-loopback
+  address, and also restricts the host names when a password is set.
+
 ### Tests
 
 - Photos and voice notes are tested end to end in both directions: AVIF to JPEG with the

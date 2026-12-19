@@ -313,7 +313,7 @@ function headerList(help, suggestions) {
 }
 const AUTH_HEADERS = ["Authorization", "CF-Access-Client-Id", "CF-Access-Client-Secret", "Proxy-Authorization"];
 
-// Field kinds: text, number, bool, secret, select.
+// Field kinds: text, number, bool, secret, select, csv (a list of strings).
 const SECTIONS = [
   { title: "Garmin", key: "garmin", fields: [
     { key: "phone", label: "Phone number", help: "The relay's Garmin Messenger account, E.164 (e.g. +4712345678)." },
@@ -371,7 +371,9 @@ const SECTIONS = [
   ] },
   { title: "Admin page", key: "admin", fields: [
     { key: "listen", label: "Listen address", help: "Applies after the process restarts. Empty turns this page off." },
-    { key: "password", label: "Password", kind: "secret", help: "Required unless the address is loopback. Applies after the process restarts." },
+    { key: "password", label: "Password", kind: "secret", help: "HTTP basic auth, any user name. Required unless the address is loopback or auth is off. Applies after the process restarts." },
+    { key: "disable_auth", label: "Turn off basic auth (a proxy in front authenticates)", kind: "bool" },
+    { key: "allowed_hosts", label: "Allowed host names", kind: "csv", help: "Host names you open this page with, comma-separated, e.g. relay.example.com. Required without a password unless the address is loopback; localhost always works." },
   ] },
 ];
 
@@ -400,6 +402,8 @@ function fieldInput(sectionKey, f, value) {
   } else if (f.kind === "secret") {
     const set = secretsSet[name];
     input = h("input", { type: "password", name, autocomplete: "new-password", placeholder: set ? "•••••••• (unchanged)" : "not set" });
+  } else if (f.kind === "csv") {
+    input = h("input", { type: "text", name, value: Array.isArray(value) ? value.join(", ") : value ?? "", spellcheck: "false" });
   } else {
     input = h("input", { type: f.kind === "number" ? "number" : "text", name, value: value ?? "", min: f.kind === "number" ? "0" : null });
   }
@@ -500,6 +504,7 @@ function collectConfig() {
       let v;
       if (f.kind === "bool") v = el.checked;
       else if (f.kind === "number") v = el.value === "" ? 0 : Number(el.value);
+      else if (f.kind === "csv") v = el.value.split(",").map((x) => x.trim()).filter(Boolean);
       else v = el.value.trim();
       setPath(cfg, `${s.key}.${f.key}`, v);
     }

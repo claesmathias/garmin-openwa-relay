@@ -158,4 +158,11 @@ func TestCommands(t *testing.T) {
 	out, code = runMain(t, "run", "-config", bad)
 	assert.Equal(t, 1, code)
 	assert.Contains(t, out, "garmin.phone is required")
+
+	// With the admin page, its own settings are still checked up front.
+	open := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(open, []byte("admin:\n  listen: \":0\"\n  disable_auth: true\n"), 0o600))
+	out, code = runMain(t, "run", "-config", open)
+	assert.Equal(t, 1, code)
+	assert.Contains(t, out, "admin.allowed_hosts is required")
 }

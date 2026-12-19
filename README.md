@@ -166,6 +166,21 @@ admin:
   password: "a-long-password"      # HTTP basic auth, any user name; required unless loopback
 ```
 
+Behind a proxy that already authenticates (Cloudflare Access, Authelia, oauth2-proxy, …) you
+can turn basic auth off. The page then only answers to the host names you list (and to
+`localhost`), so another web site cannot reach it through your browser by DNS rebinding:
+
+```yaml
+admin:
+  listen: ":8091"
+  disable_auth: true
+  allowed_hosts: ["relay.example.com"]   # the host name you open the page with
+```
+
+Only do this when every request really goes through the proxy: anyone who reaches the port
+directly can change the config. A 403 names the host it received, which is what to add to
+`allowed_hosts` if the proxy passes a different one.
+
 In Docker Compose, publish it on the host's loopback only and open http://127.0.0.1:8091:
 
 ```yaml
@@ -174,7 +189,7 @@ In Docker Compose, publish it on the host's loopback only and open http://127.0.
       - "127.0.0.1:8091:8091"
 ```
 
-Without a password the page answers only to `localhost`/`127.0.0.1` host names. Changes to
+Without a password the page answers only to `localhost`/`127.0.0.1` and `allowed_hosts`. Changes to
 `admin` and `log` take effect when the process restarts (`docker compose restart relay`).
 The *Garmin login* tab logs in `garmin.phone` only; to use another account, change
 `garmin.phone` first.
@@ -274,7 +289,7 @@ forwarding: { forward_text: true, forward_media: true, forward_location: true,
               reply_window_days: 7, prefix_sender_name: true, mark_satellite: true }
 alerts:   { whatsapp: "4791234567@c.us", cooldown_minutes: 30 }   # optional
 log:      { level: "info", pretty: false }
-admin:    { listen: "127.0.0.1:8091", password: "" }                # optional web page
+admin:    { listen: "127.0.0.1:8091", password: "", disable_auth: false, allowed_hosts: [] }   # optional web page
 ```
 
 ## Commands

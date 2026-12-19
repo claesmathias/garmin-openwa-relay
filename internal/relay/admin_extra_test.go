@@ -449,3 +449,96 @@ func TestValidateRules(t *testing.T) {
 	_, err := Load(filepath.Join(t.TempDir(), "missing.yaml"))
 	assert.ErrorContains(t, err, "reading config file")
 }
+
+func TestAdminAuthModes(t *testing.T) {
+	path := writeExampleConfig(t, "http://openwa:2785")
+	get := func(a *Admin, host, password string) *httptest.ResponseRecorder {
+		return adminClient{t: t, h: a.Handler(), host: host, password: password}.do(http.MethodGet, "/api/logs", nil)
+	}
+
+	t.Run("auth disabled: no password, listed hosts and localhost only", func(t *testing.T) {
+		a := NewAdmin(path, AdminConfig{DisableAuth: true, Password: "ignored pw", AllowedHosts: []string{" Relay.Example.com "}}, "test", nil, discardLog())
+		assert.Equal(t, http.StatusOK, get(a, "relay.example.com", "").Code, "no password asked")
+		assert.Equal(t, http.StatusOK, get(a, "RELAY.example.com:443", "").Code, "case and port do not matter")
+		assert.Equal(t, http.StatusOK, get(a, "127.0.0.1:8091", "").Code)
+		assert.Equal(t, http.StatusOK, get(a, "[::1]:8091", "").Code)
+		rec := get(a, "attacker.example", "")
+		assert.Equal(t, http.StatusForbidden, rec.Code, "DNS rebinding is refused")
+		assert.Contains(t, rec.Body.String(), `got "attacker.example"`, "the refusal names the host to allow")
+		assert.Empty(t, rec.Header().Get("WWW-Authenticate"))
+
+		// Writes still need the custom header and the same origin.
+		c := adminClient{t: t, h: a.Handler(), host: "relay.example.com"}
+		assert.Equal(t, http.StatusForbidden, c.do(http.MethodPost, "/api/restart", nil, func(r *http.Request) { r.Header.Del("X-Relay-Admin") }).Code)
+		assert.Equal(t, http.StatusForbidden, c.do(http.MethodPost, "/api/restart", nil, func(r *http.Request) { r.Header.Set("Origin", "https://evil.example") }).Code)
+		assert.Equal(t, http.StatusAccepted, c.do(http.MethodPost, "/api/restart", nil, func(r *http.Request) { r.Header.Set("Origin", "https://relay.example.com") }).Code)
+	})
+
+	t.Run("password with allowed hosts checks both", func(t *testing.T) {
+		a := NewAdmin(path, AdminConfig{Password: "correct horse", AllowedHosts: []string{"relay.example.com"}}, "test", nil, discardLog())
+		assert.Equal(t, http.StatusOK, get(a, "relay.example.com", "correct horse").Code)
+		assert.Equal(t, http.StatusUnauthorized, get(a, "relay.example.com", "").Code)
+		rec := get(a, "other.example", "correct horse")
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+		assert.Contains(t, rec.Body.String(), "not in admin.allowed_hosts")
+	})
+
+	t.Run("password without allowed hosts answers to any host", func(t *testing.T) {
+		a := NewAdmin(path, AdminConfig{Password: "correct horse"}, "test", nil, discardLog())
+		assert.Equal(t, http.StatusOK, get(a, "anything.example", "correct horse").Code)
+	})
+
+	t.Run("no password set: localhost and listed hosts", func(t *testing.T) {
+		a := NewAdmin(path, AdminConfig{AllowedHosts: []string{"relay.lan"}}, "test", nil, discardLog())
+		assert.Equal(t, http.StatusOK, get(a, "relay.lan:8091", "").Code)
+		assert.Equal(t, http.StatusOK, get(a, "localhost", "").Code)
+		assert.Equal(t, http.StatusForbidden, get(a, "attacker.example", "").Code)
+	})
+}
+
+func TestAdminConfigCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  AdminConfig
+		err  string
+	}{
+		{"off", AdminConfig{}, ""},
+		{"loopback, no password", AdminConfig{Listen: "127.0.0.1:8091"}, ""},
+		{"public, password", AdminConfig{Listen: ":8091", Password: "long enough"}, ""},
+		{"public, short password", AdminConfig{Listen: ":8091", Password: "short"}, "admin.password"},
+		{"public, auth off with hosts", AdminConfig{Listen: ":8091", DisableAuth: true, AllowedHosts: []string{"relay.example.com"}}, ""},
+		{"public, auth off without hosts", AdminConfig{Listen: ":8091", DisableAuth: true}, "admin.allowed_hosts is required"},
+		{"loopback, auth off without hosts", AdminConfig{Listen: "127.0.0.1:8091", DisableAuth: true}, ""},
+		{"IP host", AdminConfig{Listen: ":8091", DisableAuth: true, AllowedHosts: []string{"192.168.1.5", "[::1]"}}, ""},
+		{"host with port", AdminConfig{Listen: ":8091", DisableAuth: true, AllowedHosts: []string{"relay.example.com:8091"}}, "not a host name"},
+		{"host with scheme", AdminConfig{Listen: ":8091", DisableAuth: true, AllowedHosts: []string{"https://relay.example.com"}}, "not a host name"},
+		{"bad listen", AdminConfig{Listen: "8091"}, "host:port"},
+	} {
+		err := tc.cfg.Check()
+		if tc.err == "" {
+			assert.NoError(t, err, tc.name)
+		} else {
+			assert.ErrorContains(t, err, tc.err, tc.name)
+		}
+	}
+
+	cfg := baseConfig()
+	cfg.Admin = AdminConfig{Listen: ":8091", DisableAuth: true, AllowedHosts: []string{" Relay.Example.com ", ""}}
+	cfg.normalize()
+	assert.Equal(t, []string{"relay.example.com"}, cfg.Admin.AllowedHosts)
+	assert.NoError(t, cfg.Validate())
+}
+
+func TestAdminStartWarnsWithoutAuth(t *testing.T) {
+	logs := NewLogBuffer(10)
+	log := slog.New(logs.Handler(slog.NewTextHandler(io.Discard, nil)))
+	a := NewAdmin(writeExampleConfig(t, "http://openwa:2785"), AdminConfig{DisableAuth: true, AllowedHosts: []string{"x"}}, "test", nil, log)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, a.Start(ctx, "0.0.0.0:0"))
+	var warned bool
+	for _, e := range logs.Entries() {
+		warned = warned || strings.Contains(e.Message, "has no password")
+	}
+	assert.True(t, warned)
+}

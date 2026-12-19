@@ -33,13 +33,15 @@ var webFS embed.FS
 // Garmin login and test messages. It outlives relay restarts: the run loop
 // reports each relay to it with SetRunning and SetStopped.
 type Admin struct {
-	path     string // config file
-	version  string
-	password string
-	logs     *LogBuffer
-	log      *slog.Logger
-	started  time.Time
-	restart  chan struct{}
+	path         string // config file
+	version      string
+	password     string
+	auth         bool     // basic auth is on
+	allowedHosts []string // lower-case host names, see AdminConfig.AllowedHosts
+	logs         *LogBuffer
+	log          *slog.Logger
+	started      time.Time
+	restart      chan struct{}
 
 	mu        sync.Mutex
 	relay     *Relay
@@ -74,11 +76,21 @@ func NewAdmin(path string, cfg AdminConfig, version string, logs *LogBuffer, log
 		path:     path,
 		version:  version,
 		password: cfg.Password,
-		logs:     logs,
-		log:      log,
-		started:  time.Now(),
-		restart:  make(chan struct{}, 1),
-		state:    "starting",
+		auth:     cfg.authenticated(),
+		allowedHosts: func() []string {
+			var hs []string
+			for _, h := range cfg.AllowedHosts {
+				if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+					hs = append(hs, h)
+				}
+			}
+			return hs
+		}(),
+		logs:    logs,
+		log:     log,
+		started: time.Now(),
+		restart: make(chan struct{}, 1),
+		state:   "starting",
 		newAuth: func(dir string) garminLogin {
 			return gm.NewHermesAuth(gm.WithSessionDir(dir), gm.WithLogger(log))
 		},
@@ -107,7 +119,10 @@ func (a *Admin) Start(ctx context.Context, listen string) error {
 			a.log.Error("Admin server stopped", "error", err)
 		}
 	}()
-	a.log.Info("Admin page listening", "addr", "http://"+ln.Addr().String()+"/", "password", a.password != "")
+	a.log.Info("Admin page listening", "addr", "http://"+ln.Addr().String()+"/", "password", a.auth, "allowed_hosts", a.allowedHosts)
+	if !a.auth && !IsLoopbackListen(listen) {
+		a.log.Warn("The admin page has no password: make sure a proxy in front of it authenticates every request")
+	}
 	return nil
 }
 
@@ -164,8 +179,9 @@ func (a *Admin) Handler() http.Handler {
 }
 
 // guard adds security headers, checks the password and blocks cross-site
-// writes. Without a password the page is only served to loopback host names,
-// so a web page cannot reach it through DNS rebinding.
+// writes. Without a password (none set, or admin.disable_auth) the page is
+// only served to loopback host names and admin.allowed_hosts, so a web page
+// cannot reach it through DNS rebinding.
 func (a *Admin) guard(next http.Handler) http.Handler {
 	want := sha256.Sum256([]byte(a.password))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -182,12 +198,15 @@ func (a *Admin) guard(next http.Handler) http.Handler {
 			h.Set("Cache-Control", "no-cache")
 		}
 
-		if a.password == "" {
-			if !isLoopbackHost(r.Host) {
-				http.Error(w, "the admin page without a password only answers to localhost", http.StatusForbidden)
-				return
+		if !a.hostAllowed(r.Host) {
+			msg := "the admin page without a password only answers to localhost and admin.allowed_hosts"
+			if a.auth {
+				msg = "this host name is not in admin.allowed_hosts"
 			}
-		} else {
+			http.Error(w, fmt.Sprintf("%s (got %q)", msg, hostOnly(r.Host)), http.StatusForbidden)
+			return
+		}
+		if a.auth {
 			_, pw, ok := r.BasicAuth()
 			got := sha256.Sum256([]byte(pw))
 			if !ok || subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
@@ -218,12 +237,36 @@ func (a *Admin) guard(next http.Handler) http.Handler {
 	})
 }
 
-func isLoopbackHost(hostport string) bool {
+// hostAllowed applies admin.allowed_hosts. Without auth, loopback names are
+// always allowed and others only when listed, against DNS rebinding.
+func (a *Admin) hostAllowed(hostport string) bool {
+	if a.auth && len(a.allowedHosts) == 0 {
+		return true
+	}
+	if isLoopbackHost(hostport) {
+		return true
+	}
+	host := hostOnly(hostport)
+	for _, h := range a.allowedHosts {
+		if strings.Trim(h, "[]") == host {
+			return true
+		}
+	}
+	return false
+}
+
+// hostOnly returns the lower-case host name of a Host header, without port
+// or IPv6 brackets.
+func hostOnly(hostport string) string {
 	host := hostport
 	if h, _, err := net.SplitHostPort(hostport); err == nil {
 		host = h
 	}
-	host = strings.Trim(host, "[]")
+	return strings.ToLower(strings.Trim(host, "[]"))
+}
+
+func isLoopbackHost(hostport string) bool {
+	host := hostOnly(hostport)
 	if host == "localhost" {
 		return true
 	}

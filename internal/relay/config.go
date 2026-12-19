@@ -203,8 +203,48 @@ type AdminConfig struct {
 	// Empty disables it.
 	Listen string `yaml:"listen"`
 	// Password protects the page (HTTP basic auth, any user name). Required
-	// unless Listen is a loopback address.
+	// unless Listen is a loopback address or DisableAuth is set.
 	Password string `yaml:"password"`
+	// DisableAuth turns basic auth off, for a page behind a proxy that
+	// authenticates (Cloudflare Access, Authelia, ...) or on a trusted
+	// network. Password is then ignored.
+	DisableAuth bool `yaml:"disable_auth"`
+	// AllowedHosts are the host names the page answers to, without port.
+	// Without auth it always answers to localhost and loopback addresses,
+	// and to these; this guards against DNS rebinding. With a password, an
+	// empty list allows any host.
+	AllowedHosts []string `yaml:"allowed_hosts"`
+}
+
+// authenticated reports whether the page asks for a password.
+func (a AdminConfig) authenticated() bool { return !a.DisableAuth && a.Password != "" }
+
+// Check validates the admin settings.
+func (a AdminConfig) Check() error {
+	if a.Listen == "" {
+		return nil
+	}
+	if _, _, err := net.SplitHostPort(a.Listen); err != nil {
+		return fmt.Errorf("admin.listen %q is not a host:port address", a.Listen)
+	}
+	for _, h := range a.AllowedHosts {
+		if h == "" || strings.ContainsAny(h, ":/ ") && net.ParseIP(strings.Trim(h, "[]")) == nil {
+			return fmt.Errorf("admin.allowed_hosts: %q is not a host name (leave out the scheme and port)", h)
+		}
+	}
+	if IsLoopbackListen(a.Listen) {
+		return nil
+	}
+	if a.DisableAuth {
+		if len(a.AllowedHosts) == 0 {
+			return fmt.Errorf("admin.allowed_hosts is required with admin.disable_auth when admin.listen is not a loopback address: list the host names you open the page with")
+		}
+		return nil
+	}
+	if len(a.Password) < 8 {
+		return fmt.Errorf("admin.password (8+ characters) is required when admin.listen is not a loopback address, unless admin.disable_auth is set")
+	}
+	return nil
 }
 
 // IsLoopbackListen reports whether a listen address only accepts local connections.
@@ -291,6 +331,13 @@ func (c *Config) normalize() {
 	c.Fallback.WhatsApp = strings.TrimSpace(c.Fallback.WhatsApp)
 	c.Alerts.WhatsApp = strings.TrimSpace(c.Alerts.WhatsApp)
 	c.Admin.Listen = strings.TrimSpace(c.Admin.Listen)
+	hosts := c.Admin.AllowedHosts[:0:0]
+	for _, h := range c.Admin.AllowedHosts {
+		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+			hosts = append(hosts, h)
+		}
+	}
+	c.Admin.AllowedHosts = hosts
 }
 
 // Validate checks that required config fields are present and consistent.
@@ -369,15 +416,7 @@ func (c *Config) Validate() error {
 	if id := c.Alerts.WhatsApp; id != "" && !chatIDRegexp.MatchString(id) {
 		return fmt.Errorf("alerts.whatsapp %q is not a chat ID", id)
 	}
-	if a := c.Admin; a.Listen != "" {
-		if _, _, err := net.SplitHostPort(a.Listen); err != nil {
-			return fmt.Errorf("admin.listen %q is not a host:port address", a.Listen)
-		}
-		if !IsLoopbackListen(a.Listen) && len(a.Password) < 8 {
-			return fmt.Errorf("admin.password (8+ characters) is required when admin.listen is not a loopback address")
-		}
-	}
-	return nil
+	return c.Admin.Check()
 }
 
 var phoneLike = regexp.MustCompile(`^\+?[0-9][0-9 ()-]{5,}$`)
@@ -507,4 +546,8 @@ log:
 #   listen: "127.0.0.1:8091"
 #   # HTTP basic auth password (any user name); required unless listen is loopback.
 #   password: "replace-with-a-long-password"
+#   # Behind a proxy that authenticates (Cloudflare Access, Authelia, ...): turn basic
+#   # auth off and list the host names you open the page with.
+#   # disable_auth: true
+#   # allowed_hosts: ["relay.example.com"]
 `

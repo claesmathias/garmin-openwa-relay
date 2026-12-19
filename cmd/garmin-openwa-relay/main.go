@@ -367,8 +367,8 @@ func cmdRun() {
 		return
 	}
 
-	if !relay.IsLoopbackListen(cfg.Admin.Listen) && len(cfg.Admin.Password) < 8 {
-		fmt.Fprintln(os.Stderr, "Invalid config: admin.password (8+ characters) is required when admin.listen is not a loopback address")
+	if err := cfg.Admin.Check(); err != nil {
+		fmt.Fprintf(os.Stderr, "Invalid config: %v\n", err)
 		os.Exit(1)
 	}
 	admin := relay.NewAdmin(path, cfg.Admin, Version, recentLogs, slog.Default())
