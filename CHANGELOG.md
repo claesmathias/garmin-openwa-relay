@@ -18,6 +18,8 @@ All notable changes to this project. Versions follow [semantic versioning](https
 - Images are scanned with Trivy after every build; findings go to the repository's code
   scanning alerts, and fixable critical or high vulnerabilities fail the run.
 - govulncheck runs in CI and weekly.
+- Go 1.27.5, which fixes vulnerabilities in the standard library (`encoding/json` and others)
+  that the release binaries were built with. The Docker image already used it.
 - `golang.org/x/net` 0.64.0 and `golang.org/x/crypto` 0.60.0 (GO-2026-7051, GO-2026-7052; the
   relay did not call the affected code).
 
