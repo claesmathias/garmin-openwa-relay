@@ -17,6 +17,13 @@ All notable changes to this project. Versions follow [semantic versioning](https
   broke words mid-word. Form fields use 16 px text, so iOS Safari no longer zooms in when
   one gets focus.
 
+## [0.6.2] - 2026-12-19
+
+### Fixed
+
+- Admin page: the values in the Status and Plan cards line up. Every card, and the chat
+  list on a phone, now uses one label width instead of sizing it to its own labels.
+
 ## [0.6.1] - 2026-12-19
 
 ### Fixed
@@ -198,6 +205,7 @@ First release of the WhatsApp relay, forked from
 `v0.1.x` are releases of the upstream e-mail relay; see
 [palchrb/garmin-messenger-relay](https://github.com/palchrb/garmin-messenger-relay).
 
+[0.6.2]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.5.4...v0.6.0
 [0.5.4]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.5.3...v0.5.4
