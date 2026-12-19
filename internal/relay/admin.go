@@ -42,10 +42,11 @@ type Admin struct {
 	log          *slog.Logger
 	started      time.Time
 	restart      chan struct{}
+	stop         chan struct{}
 
 	mu      sync.Mutex
 	relay   *Relay
-	state   string // starting, running, stopped
+	state   string // starting, running, stopped, paused (stopped from the page)
 	lastErr string
 	savedAt time.Time // last config save from the page
 	probe   *openWAProbe
@@ -94,6 +95,7 @@ func NewAdmin(path string, cfg AdminConfig, version string, logs *LogBuffer, log
 		log:     log,
 		started: time.Now(),
 		restart: make(chan struct{}, 1),
+		stop:    make(chan struct{}, 1),
 		state:   "starting",
 		newAuth: func(dir string) garminLogin {
 			return gm.NewHermesAuth(gm.WithSessionDir(dir), gm.WithLogger(log))
@@ -130,14 +132,32 @@ func (a *Admin) Start(ctx context.Context, listen string) error {
 	return nil
 }
 
-// RestartRequested fires when the page asks for the relay to restart.
+// RestartRequested fires when the page asks for the relay to restart, or to
+// start again after it stopped.
 func (a *Admin) RestartRequested() <-chan struct{} { return a.restart }
+
+// StopRequested fires when the page asks for the relay to stop relaying.
+func (a *Admin) StopRequested() <-chan struct{} { return a.stop }
 
 // SetStarting reports that a relay is being started.
 func (a *Admin) SetStarting() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.relay, a.state, a.lastErr = nil, "starting", ""
+	// A stop asked for while no relay ran must not stop the new one.
+	select {
+	case <-a.stop:
+	default:
+	}
+}
+
+// SetPaused reports that the relay stopped because the page asked it to; it
+// stays stopped until the page starts it again.
+func (a *Admin) SetPaused() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.relay, a.state, a.lastErr = nil, "paused", ""
+	a.probeAt = time.Time{}
 }
 
 // SetRunning reports the relay that is now running.
@@ -208,6 +228,10 @@ func (a *Admin) Handler() http.Handler {
 	mux.HandleFunc("GET /api/config", a.handleGetConfig)
 	mux.HandleFunc("PUT /api/config", a.handlePutConfig)
 	mux.HandleFunc("POST /api/restart", a.handleRestart)
+	mux.HandleFunc("POST /api/stop", a.handleStop)
+	mux.HandleFunc("POST /api/start", a.handleStart)
+	mux.HandleFunc("POST /api/openwa/session/{action}", a.handleOpenWASession)
+	mux.HandleFunc("POST /api/traffic/reset-fails", a.handleResetFails)
 	mux.HandleFunc("POST /api/garmin/login/request", a.handleLoginRequest)
 	mux.HandleFunc("POST /api/garmin/login/confirm", a.handleLoginConfirm)
 	mux.HandleFunc("POST /api/test-whatsapp", a.handleTestWhatsApp)
@@ -506,6 +530,85 @@ func (a *Admin) handleRestart(w http.ResponseWriter, _ *http.Request) {
 	a.log.Info("Restart requested from the admin page")
 	a.requestRestart()
 	writeJSON(w, http.StatusAccepted, map[string]bool{"restarting": true})
+}
+
+func (a *Admin) handleStop(w http.ResponseWriter, _ *http.Request) {
+	a.mu.Lock()
+	state := a.state
+	a.mu.Unlock()
+	if state != "running" && state != "starting" {
+		writeErr(w, http.StatusConflict, "the relay is not running")
+		return
+	}
+	a.log.Info("Stop requested from the admin page")
+	select {
+	case a.stop <- struct{}{}:
+	default:
+	}
+	writeJSON(w, http.StatusAccepted, map[string]bool{"stopping": true})
+}
+
+func (a *Admin) handleStart(w http.ResponseWriter, _ *http.Request) {
+	a.mu.Lock()
+	state := a.state
+	a.mu.Unlock()
+	if state == "running" || state == "starting" {
+		writeErr(w, http.StatusConflict, "the relay is already running")
+		return
+	}
+	a.log.Info("Start requested from the admin page")
+	a.requestRestart()
+	writeJSON(w, http.StatusAccepted, map[string]bool{"starting": true})
+}
+
+// handleOpenWASession starts or stops the WhatsApp session in OpenWA. Stopping
+// keeps OpenWA's pairing, so starting it again needs no new QR scan. It does
+// not log the device out.
+func (a *Admin) handleOpenWASession(w http.ResponseWriter, r *http.Request) {
+	action := r.PathValue("action")
+	if action != "start" && action != "stop" {
+		writeErr(w, http.StatusNotFound, "unknown action %q", action)
+		return
+	}
+	cfg, rl, err := a.activeConfig()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	ow := NewOpenWA(cfg.OpenWA, a.log)
+	if rl != nil && rl.ow != nil {
+		ow = rl.ow
+	}
+	// Starting can take a while: OpenWA launches the WhatsApp engine first.
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+	if action == "start" {
+		err = ow.StartSession(ctx)
+	} else {
+		err = ow.StopSession(ctx)
+	}
+	a.mu.Lock()
+	a.probeAt = time.Time{}
+	a.mu.Unlock()
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "%v", err)
+		return
+	}
+	a.log.Info("OpenWA session "+action+" requested from the admin page", "session", cfg.OpenWA.Session)
+	writeJSON(w, http.StatusOK, map[string]string{"action": action, "session": cfg.OpenWA.Session})
+}
+
+func (a *Admin) handleResetFails(w http.ResponseWriter, _ *http.Request) {
+	a.mu.Lock()
+	rl := a.relay
+	a.mu.Unlock()
+	if rl == nil {
+		writeErr(w, http.StatusConflict, "the relay is not running")
+		return
+	}
+	rl.ResetTrafficFails()
+	a.log.Info("Failed-delivery counters cleared from the admin page")
+	writeJSON(w, http.StatusOK, map[string]bool{"cleared": true})
 }
 
 // ---------------------------------------------------------------------------

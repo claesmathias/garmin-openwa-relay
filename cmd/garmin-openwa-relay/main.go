@@ -397,11 +397,15 @@ func cmdRun() {
 		}()
 
 		var err error
-		restart := false
+		restart, paused := false, false
 		select {
 		case err = <-done:
 		case <-admin.RestartRequested():
 			restart = true
+			stopRun()
+			err = <-done
+		case <-admin.StopRequested():
+			paused = true
 			stopRun()
 			err = <-done
 		}
@@ -413,16 +417,21 @@ func cmdRun() {
 			slog.Info("Restarting the relay")
 			continue
 		}
-		if err != nil {
+		switch {
+		case paused:
+			slog.Info("Relay stopped from the admin page; start it again there")
+			admin.SetPaused()
+		case err != nil:
 			slog.Error("Relay stopped; fix it on the admin page, then restart", "error", err)
-		} else {
+			admin.SetStopped(err)
+		default:
 			slog.Warn("Relay stopped; restart it from the admin page")
+			admin.SetStopped(nil)
 		}
-		admin.SetStopped(err)
 		select {
 		case <-ctx.Done():
 		case <-admin.RestartRequested():
-			slog.Info("Restarting the relay")
+			slog.Info("Starting the relay")
 		}
 	}
 	log.Info().Msg("Shutdown complete")

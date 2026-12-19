@@ -2,6 +2,17 @@
 
 All notable changes to this project. Versions follow [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Admin page: *Stop relay* and *Start relay* buttons. A stopped relay stays stopped until it
+  is started from the page; the page itself keeps running.
+- Admin page: *Stop session* and *Start session* on the WhatsApp card, to stop and start the
+  session in OpenWA. Stopping keeps the pairing; the page does not offer a logout.
+- Admin page: *Clear failed* resets the failed-delivery counters.
+- The allowed host names are edited as removable chips instead of a comma-separated field.
+
 ## [0.5.2] - 2026-12-19
 
 ### Added

@@ -14,6 +14,12 @@ Garmin inReach ──SignalR──▶ garmin-openwa-relay ──REST────
                ◀──REST────                       ◀──webhook──
 ```
 
+Everything can be set up and run from a **web admin page**: a form for every setting
+(OpenWA, webhook, mappings and routes, custom headers, alerts), the Garmin SMS login, live
+status of both connections, start and stop controls, test messages and the logs. It is
+optional; see [Admin page](#admin-page) and [Setup from the web page](#setup-from-the-web-page).
+The command line (`init`, `login`, `status`, …) does the same without it.
+
 ## How routing works
 
 Each **mapping** pairs one Garmin sender with one WhatsApp chat:
@@ -120,6 +126,22 @@ docker compose up -d relay
 docker compose logs -f relay
 ```
 
+### Setup from the web page
+
+Instead of editing `config.yaml` and running `login` (steps 2 to 4), you can do both in the
+browser:
+
+1. Run `docker compose run --rm relay init`, and in `relay-data/config.yaml` uncomment the
+   `admin:` section: set `listen: ":8091"` and a `password` (8+ characters).
+2. In `docker-compose.yml`, uncomment the relay's `ports:` lines (`127.0.0.1:8091:8091`).
+3. `docker compose up -d relay` and open http://127.0.0.1:8091 (any user name, your password).
+4. On *Config*, fill in the Garmin phone number, the OpenWA API key and session, the webhook
+   secret and your mappings, and save. On *Garmin login*, request the SMS code and enter it.
+   The relay restarts and the *Status* tab shows both connections.
+
+With the page on, the relay keeps running when the config is incomplete or the Garmin session
+is missing, so you can finish the setup there.
+
 `relay-data/` holds the config and the Garmin session. `openwa-data/` holds the WhatsApp
 pairing. Both are secrets, so keep them out of version control (this repo's `.gitignore`
 already excludes them, as well as `docker-compose.yml` and `config.yaml`).
@@ -162,11 +184,19 @@ Docker Compose does not restart unhealthy containers by itself. The status is th
 
 An optional web page shows and manages the running relay:
 
-- **Status:** the Garmin connection, the OpenWA session and webhook, messages relayed in each
-  direction, the configured chats (with a *Send test* button each) and recent warnings and errors.
+- **Status:** the Garmin connection (with the account the saved session belongs to, and a
+  warning when that is not `garmin.phone`), the OpenWA session and webhook, messages relayed in
+  each direction, the configured chats (with a *Send test* button each) and recent warnings and
+  errors. *Clear failed* resets the failed-delivery counters.
+- **Controls:** *Stop relay* stops relaying, and *Start relay* starts it again; the page keeps
+  running in between. Messages that arrive while it is stopped are not relayed. *Restart relay*
+  reconnects both sides and applies a saved config. On the WhatsApp card, *Stop session* and
+  *Start session* stop and start the session in OpenWA. Stopping keeps the pairing, so starting
+  needs no new QR scan, but it disconnects WhatsApp for every app that uses that session, not
+  only the relay. The page never logs the session out.
 - **Config:** a form for every setting. Saving checks the config the same way `run` does and
   writes `config.yaml` in place, keeping its comments. Secrets are never shown; leave them
-  blank to keep them. *Restart relay* applies the change without restarting the container.
+  blank to keep them. Allowed host names are edited as a list: type one and press Enter.
 - **Garmin login:** request the SMS code and enter it in the browser instead of running `login`.
 - **Logs:** the latest 300 records at info level and above.
 
@@ -204,8 +234,9 @@ In Docker Compose, publish it on the host's loopback only and open http://127.0.
 
 Without a password the page answers only to `localhost`/`127.0.0.1` and `allowed_hosts`. Changes to
 `admin` and `log` take effect when the process restarts (`docker compose restart relay`).
-The *Garmin login* tab logs in `garmin.phone` only; to use another account, change
-`garmin.phone` first.
+The *Garmin login* tab logs in `garmin.phone` only. To switch accounts, change `garmin.phone`,
+save, and log in with the new number: until then the relay refuses to start on the old
+account's session.
 
 ### Using an existing OpenWA
 

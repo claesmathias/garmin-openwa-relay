@@ -113,6 +113,11 @@ function renderBanners(st) {
       h("p", {}, "The relay is stopped" + (st.error ? ": " + st.error : ".")),
       h("button", { type: "button", class: "btn small", onclick: restart }, "Restart relay")));
   }
+  if (st.state === "paused") {
+    items.push(h("div", { class: "banner warn" },
+      h("p", {}, "The relay was stopped from this page. Messages are not relayed until you start it again."),
+      h("button", { type: "button", class: "btn small", onclick: startRelay }, "Start relay")));
+  }
   if (st.garmin.session_mismatch || (st.relay && st.relay.account && st.garmin.phone && digits(st.relay.account) !== digits(st.garmin.phone))) {
     const acct = (st.relay && st.relay.account) || st.garmin.session_phone;
     items.push(h("div", { class: "banner bad" },
@@ -148,9 +153,16 @@ function renderStatus(st) {
     level = "warn"; label = "Starting…";
   } else if (st.state === "stopped") {
     level = "bad"; label = "Stopped";
+  } else if (st.state === "paused") {
+    level = "warn"; label = "Stopped from this page";
   }
   pill.className = "pill " + level;
   pill.textContent = label;
+  const live = st.state === "running" || st.state === "starting";
+  const power = $("#power-btn");
+  power.textContent = live ? "Stop relay" : "Start relay";
+  power.onclick = live ? stopRelay : startRelay;
+  $("#restart-btn").hidden = !live;
 
   renderBanners(st);
 
@@ -186,6 +198,7 @@ function renderStatus(st) {
     p && p.phone && ["WhatsApp", p.phone],
     ["Gateway", h("span", { class: "mono" }, st.openwa.url || "—")],
     p && p.error && ["Error", p.error],
+    p && p.reachable && p.status && ["Session control", sessionButton(p)],
   ]);
 
   // Webhook
@@ -216,6 +229,7 @@ function renderStatus(st) {
   $("#traffic").replaceChildren(
     stat("Garmin → WhatsApp", t && t.garmin_to_whatsapp, t && t.garmin_to_whatsapp_failed, t && t.last_garmin_to_whatsapp),
     stat("WhatsApp → Garmin", t && t.whatsapp_to_garmin, t && t.whatsapp_to_garmin_failed, t && t.last_whatsapp_to_garmin));
+  $("#clear-fails").hidden = !(t && (t.garmin_to_whatsapp_failed || t.whatsapp_to_garmin_failed));
 
   // Chats
   const rows = [];
@@ -303,6 +317,62 @@ async function restart() {
 }
 $("#restart-btn").addEventListener("click", restart);
 
+async function stopRelay() {
+  if (!confirm("Stop the relay? Garmin and WhatsApp messages are not relayed until you start it again. The admin page keeps running.")) return;
+  try {
+    await api("POST", "/api/stop");
+    toast("Stopping the relay…");
+    setTimeout(() => refreshStatus(true), 1000);
+  } catch (e) {
+    toast("Stop failed: " + e.message);
+  }
+}
+
+async function startRelay() {
+  try {
+    await api("POST", "/api/start");
+    toast("Starting the relay…");
+    setTimeout(() => refreshStatus(true), 1500);
+  } catch (e) {
+    toast("Start failed: " + e.message);
+  }
+}
+
+// OpenWA states in which the WhatsApp session is not connected or connecting.
+const SESSION_DOWN = ["stopped", "disconnected", "failed", "logged_out", "idle", "created"];
+
+function sessionButton(p) {
+  const down = SESSION_DOWN.includes(String(p.status).toLowerCase());
+  return h("button", { type: "button", class: "btn small", onclick: (e) => sessionAction(down ? "start" : "stop", p, e.currentTarget) },
+    down ? "Start session" : "Stop session");
+}
+
+async function sessionAction(action, p, btn) {
+  if (action === "stop" && !confirm(`Stop the WhatsApp session "${p.name || "?"}" in OpenWA?\n\nThis disconnects WhatsApp for everything that uses this session, not just the relay. The pairing is kept: Start session reconnects it without a new QR scan.`)) return;
+  btn.disabled = true;
+  try {
+    await api("POST", "/api/openwa/session/" + action);
+    toast(action === "start" ? "WhatsApp session starting…" : "WhatsApp session stopped");
+    await refreshStatus(true);
+  } catch (e) {
+    toast(`Session ${action} failed: ${e.message}`);
+    btn.disabled = false;
+  }
+}
+
+$("#clear-fails").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try {
+    await api("POST", "/api/traffic/reset-fails");
+    await refreshStatus(false);
+  } catch (err) {
+    toast("Could not clear: " + err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Config editor
 // ---------------------------------------------------------------------------
@@ -384,7 +454,7 @@ const SECTIONS = [
     { key: "listen", label: "Listen address", help: "Applies after the process restarts. Empty turns this page off." },
     { key: "password", label: "Password", kind: "secret", help: "HTTP basic auth, any user name. Required unless the address is loopback or auth is off. Applies after the process restarts." },
     { key: "disable_auth", label: "Turn off basic auth (a proxy in front authenticates)", kind: "bool" },
-    { key: "allowed_hosts", label: "Allowed host names", kind: "csv", help: "Host names you open this page with, comma-separated, e.g. relay.example.com. Required without a password unless the address is loopback; localhost always works." },
+    { key: "allowed_hosts", label: "Allowed host names", kind: "csv", help: "Host names you open this page with, e.g. relay.example.com. Type one and press Enter; click × to remove. Required without a password unless the address is loopback; localhost always works." },
   ] },
 ];
 
@@ -414,11 +484,46 @@ function fieldInput(sectionKey, f, value) {
     const set = secretsSet[name];
     input = h("input", { type: "password", name, autocomplete: "new-password", placeholder: set ? "•••••••• (unchanged)" : "not set" });
   } else if (f.kind === "csv") {
-    input = h("input", { type: "text", name, value: Array.isArray(value) ? value.join(", ") : value ?? "", spellcheck: "false" });
+    return h("div", { class: "field" }, h("span", { class: "flabel" }, f.label), chipInput(name, value, f.placeholder), f.help ? h("span", { class: "help" }, f.help) : null);
   } else {
     input = h("input", { type: f.kind === "number" ? "number" : "text", name, value: value ?? "", min: f.kind === "number" ? "0" : null });
   }
   return h("label", {}, f.label, input, f.help ? h("span", { class: "help" }, f.help) : null);
+}
+
+// chipInput edits a list of strings as removable chips. The list is kept,
+// comma-separated, in a hidden input named name, which collectConfig reads.
+function chipInput(name, value, placeholder) {
+  const items = (Array.isArray(value) ? value : String(value ?? "").split(",")).map((x) => String(x).trim()).filter(Boolean);
+  const hidden = h("input", { type: "hidden", name });
+  const box = h("div", { class: "chips" });
+  const entry = h("input", { type: "text", class: "chip-entry", spellcheck: "false", autocapitalize: "off", placeholder: placeholder || "Add a host name and press Enter" });
+
+  const sync = () => { hidden.value = items.join(","); };
+  const draw = () => {
+    box.replaceChildren(...items.map((it, i) => h("span", { class: "chip" },
+      h("span", { class: "mono" }, it),
+      h("button", { type: "button", class: "chip-x", "aria-label": "Remove " + it, title: "Remove",
+        onclick: () => { items.splice(i, 1); sync(); draw(); entry.focus(); } }, "×"))), entry);
+  };
+  const add = () => {
+    let changed = false;
+    for (const part of entry.value.split(/[\s,]+/)) {
+      const v = part.trim().toLowerCase();
+      if (v && !items.includes(v)) { items.push(v); changed = true; }
+    }
+    entry.value = "";
+    if (changed) { sync(); draw(); entry.focus(); }
+  };
+  entry.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === "," || e.key === " ") { e.preventDefault(); add(); }
+    else if (e.key === "Backspace" && entry.value === "" && items.length) { items.pop(); sync(); draw(); entry.focus(); }
+  });
+  entry.addEventListener("blur", add);
+  box.addEventListener("click", (e) => { if (e.target === box) entry.focus(); });
+  sync();
+  draw();
+  return h("div", {}, box, hidden);
 }
 
 let datalistSeq = 0;

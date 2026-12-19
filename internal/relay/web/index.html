@@ -19,6 +19,7 @@
   </div>
   <div class="top-actions">
     <span class="pill" id="state-pill">…</span>
+    <button type="button" class="btn" id="power-btn">Stop relay</button>
     <button type="button" class="btn" id="restart-btn">Restart relay</button>
   </div>
 </header>
@@ -50,7 +51,10 @@
     </div>
 
     <article class="card">
-      <h2>Traffic since the relay started</h2>
+      <div class="card-head">
+        <h2>Traffic since the relay started</h2>
+        <button type="button" class="btn small" id="clear-fails" hidden>Clear failed</button>
+      </div>
       <div class="grid traffic" id="traffic"></div>
     </article>
 

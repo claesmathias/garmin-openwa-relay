@@ -202,3 +202,15 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid color-mix(i
   .loglist li { grid-template-columns: 1fr; gap: 2px; }
 }
 .addrow { margin-top: 10px; }
+
+/* Chip list (allowed host names) */
+.field { display: flex; flex-direction: column; gap: 4px; }
+.field .flabel { font-weight: 500; font-size: 13px; }
+.field .help { font-weight: 400; color: var(--muted); font-size: 12px; }
+.chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-height: 38px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); cursor: text; }
+.chips:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent); }
+.chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 4px 3px 10px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 12%, transparent); font-size: 13px; }
+.chip-x { border: 0; background: transparent; color: var(--muted); font-size: 16px; line-height: 1; width: 22px; height: 22px; border-radius: 50%; cursor: pointer; padding: 0; }
+.chip-x:hover, .chip-x:focus-visible { background: color-mix(in srgb, var(--bad) 15%, transparent); color: var(--bad); }
+.chips .chip-entry { flex: 1; width: auto; min-width: 160px; border: 0; background: transparent; padding: 4px; }
+.chips .chip-entry:focus { outline: 0; }

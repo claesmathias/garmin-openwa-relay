@@ -447,6 +447,22 @@ func (c *OpenWA) DeleteWebhook(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodDelete, p, nil, nil)
 }
 
+// StartSession asks OpenWA to connect the configured session to WhatsApp.
+func (c *OpenWA) StartSession(ctx context.Context) error { return c.sessionAction(ctx, "/start") }
+
+// StopSession disconnects the configured session from WhatsApp. OpenWA keeps
+// the pairing, so StartSession reconnects it without a new QR scan; this is
+// not a logout.
+func (c *OpenWA) StopSession(ctx context.Context) error { return c.sessionAction(ctx, "/stop") }
+
+func (c *OpenWA) sessionAction(ctx context.Context, suffix string) error {
+	p, err := c.sessionPath(ctx, suffix)
+	if err != nil {
+		return err
+	}
+	return c.do(ctx, http.MethodPost, p, nil, nil)
+}
+
 // DeleteWebhooksByURL removes the configured session's webhooks that post to
 // hookURL, and returns how many it removed.
 func (c *OpenWA) DeleteWebhooksByURL(ctx context.Context, hookURL string) (int, error) {

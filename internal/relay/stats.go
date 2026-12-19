@@ -51,6 +51,15 @@ func (s *stats) snapshot() TrafficStats {
 	return s.s
 }
 
+// resetFails clears the failed counters, leaving the delivered counts and the
+// last-delivered times untouched.
+func (s *stats) resetFails() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.s.GarminToWhatsAppFails = 0
+	s.s.WhatsAppToGarminFails = 0
+}
+
 // RuntimeStatus is the live state of a running relay.
 type RuntimeStatus struct {
 	StartedAt         time.Time    `json:"started_at"`
@@ -82,3 +91,6 @@ func (r *Relay) RuntimeStatus() RuntimeStatus {
 	}
 	return st
 }
+
+// ResetTrafficFails clears the failed-delivery counters.
+func (r *Relay) ResetTrafficFails() { r.stats.resetFails() }
