@@ -95,7 +95,7 @@ func TestAdminConfigRoundTripKeepsCommentsAndSecrets(t *testing.T) {
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	text := string(data)
-	assert.Contains(t, text, "# E.164 phone number registered with Garmin Messenger", "comments are kept")
+	assert.Contains(t, text, "# The relay's own Garmin Messenger account", "comments are kept")
 	assert.Contains(t, text, `phone: "+4799999999"`, "quoting is kept")
 	assert.Contains(t, text, "0123456789abcdef-secret", "blank secret keeps the stored one")
 	assert.Contains(t, text, "replace-with-your-openwa-api-key")

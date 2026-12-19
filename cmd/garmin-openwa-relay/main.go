@@ -184,13 +184,17 @@ func cmdLogin() {
 
 	phone := cfg.Garmin.Phone
 	if phone == "" {
-		fmt.Print("Phone number (E.164, e.g. +4712345678): ")
+		fmt.Print("Phone number, with + and country code (e.g. +32470123456): ")
 		if !scanner.Scan() {
 			os.Exit(1)
 		}
-		phone = strings.TrimSpace(scanner.Text())
+		phone = relay.NormalizePhone(scanner.Text())
 	} else {
 		fmt.Printf("Logging in as %s (from config)\n", phone)
+	}
+	if err := relay.CheckPhone("phone", phone); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 
 	dir := sessionDir(cfg)

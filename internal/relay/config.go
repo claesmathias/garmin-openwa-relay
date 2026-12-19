@@ -30,7 +30,7 @@ type Config struct {
 
 // GarminConfig holds Garmin Messenger credentials and session storage.
 type GarminConfig struct {
-	// Phone is the E.164 phone number registered with Garmin Messenger, e.g. "+4712345678".
+	// Phone is the relay account's Garmin Messenger number with + and country code, e.g. "+4712345678".
 	Phone string `yaml:"phone"`
 	// Email is the Garmin account's email address. Optional, and only shown on
 	// the admin page: Garmin Messenger itself knows the account by its phone.
@@ -44,7 +44,7 @@ type GarminConfig struct {
 // page shows: usually the account of the inReach that writes to the relay.
 // It has its own login and session, kept apart from the relay's.
 type PlanConfig struct {
-	// Phone is the E.164 phone number of that Garmin account. Empty turns the
+	// Phone is that Garmin account's number with + and country code. Empty turns the
 	// plan check off.
 	Phone string `yaml:"phone"`
 	// SessionDir is where its login is stored. It must differ from
@@ -330,7 +330,8 @@ func Load(path string) (*Config, error) {
 }
 
 func (c *Config) normalize() {
-	c.Plan.Phone = strings.TrimSpace(c.Plan.Phone)
+	c.Garmin.Phone = NormalizePhone(c.Garmin.Phone)
+	c.Plan.Phone = NormalizePhone(c.Plan.Phone)
 	c.OpenWA.URL = strings.TrimRight(strings.TrimSpace(c.OpenWA.URL), "/")
 	c.OpenWA.Session = strings.TrimSpace(c.OpenWA.Session)
 	c.OpenWA.Webhook.URL = strings.TrimSpace(c.OpenWA.Webhook.URL)
@@ -370,6 +371,9 @@ func (c *Config) normalize() {
 func (c *Config) Validate() error {
 	if c.Garmin.Phone == "" {
 		return fmt.Errorf("garmin.phone is required")
+	}
+	if err := CheckPhone("garmin.phone", c.Garmin.Phone); err != nil {
+		return err
 	}
 	if e := c.Garmin.Email; e != "" && (!strings.Contains(e, "@") || strings.ContainsAny(e, " \t\r\n")) {
 		return fmt.Errorf("garmin.email %q is not an email address", e)
@@ -457,8 +461,8 @@ func (p PlanConfig) check(relayDir string) error {
 	if p.Phone == "" {
 		return nil
 	}
-	if !phoneLike.MatchString(p.Phone) {
-		return fmt.Errorf("plan.phone %q is not a phone number (E.164, e.g. +4712345678)", p.Phone)
+	if err := CheckPhone("plan.phone", p.Phone); err != nil {
+		return err
 	}
 	if p.SessionDir == "" {
 		return fmt.Errorf("plan.session_dir is required when plan.phone is set")
@@ -474,6 +478,34 @@ func samePath(a, b string) bool {
 		return false
 	}
 	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+// e164 is an international phone number: "+", a country code that does not
+// start with 0, and 7 to 15 digits in all.
+var e164 = regexp.MustCompile(`^\+[1-9][0-9]{6,14}$`)
+
+// NormalizePhone trims a phone number and drops the spaces, dashes, dots and
+// parentheses people type for readability: "+32 474 29-48-11" becomes
+// "+32474294811". Anything else is left for CheckPhone to reject.
+func NormalizePhone(s string) string {
+	return strings.NewReplacer(" ", "", "-", "", ".", "", "(", "", ")", "", "\t", "").Replace(strings.TrimSpace(s))
+}
+
+// CheckPhone reports whether s (after NormalizePhone) is an international
+// number with "+" and country code. field names the setting in the error.
+func CheckPhone(field, s string) error {
+	n := NormalizePhone(s)
+	switch {
+	case n == "":
+		return fmt.Errorf("%s is empty: enter the number with + and country code, e.g. +32470123456", field)
+	case strings.HasPrefix(n, "00"):
+		return fmt.Errorf("%s %q: write + instead of 00, e.g. +%s", field, s, n[2:])
+	case !strings.HasPrefix(n, "+"):
+		return fmt.Errorf("%s %q has no country code: start with + and the country code, e.g. +32470123456", field, s)
+	case !e164.MatchString(n):
+		return fmt.Errorf("%s %q is not a valid international number: + followed by the country code and number, 7 to 15 digits, e.g. +32470123456", field, s)
+	}
+	return nil
 }
 
 var phoneLike = regexp.MustCompile(`^\+?[0-9][0-9 ()-]{5,}$`)
@@ -522,7 +554,7 @@ const ExampleConfig = `# garmin-openwa-relay configuration
 # Run "garmin-openwa-relay login" to authenticate with Garmin after editing this file.
 
 garmin:
-  # E.164 phone number registered with Garmin Messenger (the relay's own account).
+  # The relay's own Garmin Messenger account: + and country code, e.g. +32470123456.
   phone: "+4712345678"
   # The account's email address (optional, only shown on the admin page).
   email: ""

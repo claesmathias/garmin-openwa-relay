@@ -394,15 +394,16 @@ function headerList(help, suggestions) {
 }
 const AUTH_HEADERS = ["Authorization", "CF-Access-Client-Id", "CF-Access-Client-Secret", "Proxy-Authorization"];
 
-// Field kinds: text, number, bool, secret, select, csv (a list of strings).
+// Field kinds: text, number, bool, secret, select, csv (a list of strings),
+// phone (international number, checked with phoneError before saving).
 const SECTIONS = [
   { title: "Garmin", key: "garmin", fields: [
-    { key: "phone", label: "Phone number", help: "The relay's Garmin Messenger account, E.164 (e.g. +4712345678)." },
+    { key: "phone", label: "Phone number", kind: "phone", required: true, help: "The relay's Garmin Messenger account, with + and country code (e.g. +32470123456)." },
     { key: "email", label: "Account email", help: "Optional. The Garmin account's email address, shown on this page only." },
     { key: "session_dir", label: "Session directory", help: "Where the Garmin login is stored." },
   ] },
   { title: "Plan", key: "plan", fields: [
-    { key: "phone", label: "Plan account phone", help: "Optional. The Garmin account whose inReach plan the Plan tab shows, usually the inReach that writes to the relay. Logs in separately." },
+    { key: "phone", label: "Plan account phone", kind: "phone", help: "Optional, with + and country code. The Garmin account whose inReach plan the Plan tab shows, usually the inReach that writes to the relay. Logs in separately." },
     { key: "session_dir", label: "Plan session directory", help: "Where the plan account's login is stored. Must differ from the Garmin session directory." },
   ] },
   { title: "OpenWA", key: "openwa", fields: [
@@ -490,6 +491,8 @@ function fieldInput(sectionKey, f, value) {
     input = h("input", { type: "password", name, autocomplete: "new-password", placeholder: set ? "•••••••• (unchanged)" : "not set" });
   } else if (f.kind === "csv") {
     return h("div", { class: "field" }, h("span", { class: "flabel" }, f.label), chipInput(name, value, f.placeholder), f.help ? h("span", { class: "help" }, f.help) : null);
+  } else if (f.kind === "phone") {
+    input = h("input", { type: "tel", name, value: value ?? "", placeholder: "+32470123456", autocomplete: "off", spellcheck: "false" });
   } else {
     input = h("input", { type: f.kind === "number" ? "number" : "text", name, value: value ?? "", min: f.kind === "number" ? "0" : null });
   }
@@ -612,6 +615,36 @@ function collectList(path) {
   return items;
 }
 
+// normalizePhone and phoneError mirror NormalizePhone and CheckPhone in
+// config.go: "+", a country code that does not start with 0, 7–15 digits.
+function normalizePhone(v) {
+  return String(v ?? "").trim().replace(/[\s().-]/g, "");
+}
+function phoneError(label, v) {
+  const n = normalizePhone(v);
+  if (!n) return `${label}: enter the number with + and country code, e.g. +32470123456.`;
+  if (n.startsWith("00")) return `${label}: write + instead of 00, e.g. +${n.slice(2)}.`;
+  if (!n.startsWith("+")) return `${label}: start with + and the country code, e.g. +32470123456.`;
+  if (!/^\+[1-9][0-9]{6,14}$/.test(n)) return `${label}: not a valid international number (+, country code and number, 7 to 15 digits).`;
+  return "";
+}
+
+// configErrors checks the phone fields before the config is sent.
+function configErrors() {
+  const errs = [];
+  for (const s of SECTIONS) {
+    for (const f of s.fields || []) {
+      if (f.kind !== "phone") continue;
+      const el = document.querySelector(`[name="${s.key}.${f.key}"]`);
+      const err = el.value.trim() || f.required ? phoneError(f.label, el.value) : "";
+      el.setCustomValidity(err);
+      el.setAttribute("aria-invalid", err ? "true" : "false");
+      if (err) errs.push({ el, err });
+    }
+  }
+  return errs;
+}
+
 function collectConfig() {
   const cfg = {};
   for (const s of SECTIONS) {
@@ -626,6 +659,7 @@ function collectConfig() {
       if (f.kind === "bool") v = el.checked;
       else if (f.kind === "number") v = el.value === "" ? 0 : Number(el.value);
       else if (f.kind === "csv") v = el.value.split(",").map((x) => x.trim()).filter(Boolean);
+      else if (f.kind === "phone") v = normalizePhone(el.value);
       else v = el.value.trim();
       setPath(cfg, `${s.key}.${f.key}`, v);
     }
@@ -655,6 +689,12 @@ $("#config-reload").addEventListener("click", loadConfig);
 
 $("#config-form").addEventListener("submit", async (e) => {
   e.preventDefault();
+  const errs = configErrors();
+  if (errs.length) {
+    configMsg(errs.map((x) => x.err).join(" "), "bad");
+    errs[0].el.focus();
+    return;
+  }
   const btn = e.submitter;
   btn.disabled = true;
   configMsg("Saving…");
@@ -685,11 +725,19 @@ function loginMsg(text, cls) {
 
 $("#otp-request").addEventListener("submit", async (e) => {
   e.preventDefault();
+  const phone = normalizePhone(e.target.phone.value);
+  // Empty means "use garmin.phone"; the server checks that one.
+  const err = phone ? phoneError("Phone number", phone) : "";
+  if (err) {
+    loginMsg(err, "bad");
+    e.target.phone.focus();
+    return;
+  }
   const btn = e.submitter;
   btn.disabled = true;
   loginMsg("Requesting a code…");
   try {
-    const res = await api("POST", "/api/garmin/login/request", { phone: e.target.phone.value.trim() });
+    const res = await api("POST", "/api/garmin/login/request", { phone });
     $("#otp-request").hidden = true;
     $("#otp-confirm").hidden = false;
     $("#otp-confirm [name=code]").focus();

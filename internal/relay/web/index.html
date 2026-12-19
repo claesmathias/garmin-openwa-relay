@@ -98,8 +98,8 @@
       <h2>Log in to Garmin Messenger</h2>
       <p class="hint">Garmin sends a 6-digit code by SMS to the relay's phone number. After a successful login the relay restarts with the new session.</p>
       <form id="otp-request" class="stack" novalidate>
-        <label>Phone number (E.164)
-          <input name="phone" type="tel" placeholder="+4712345678" required>
+        <label>Phone number (with + and country code)
+          <input name="phone" type="tel" placeholder="+32470123456" autocomplete="off" spellcheck="false" required>
         </label>
         <button type="submit" class="btn primary">Send SMS code</button>
       </form>

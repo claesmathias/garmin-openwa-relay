@@ -729,6 +729,10 @@ func (a *Admin) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	keepHeaderValues(next.OpenWA.Headers, current.OpenWA.Headers)
 	keepHeaderValues(next.OpenWA.Webhook.Headers, current.OpenWA.Webhook.Headers)
 
+	// Store phone numbers compact: "+32 474 29 48 11" is written as "+32474294811".
+	next.Garmin.Phone = NormalizePhone(next.Garmin.Phone)
+	next.Plan.Phone = NormalizePhone(next.Plan.Phone)
+
 	// Validate a normalized copy, the way Load would read the file.
 	check, err := roundTrip(next)
 	if err != nil {
@@ -950,12 +954,16 @@ func (a *Admin) handleLoginRequest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
-	phone := strings.TrimSpace(body.Phone)
+	phone := NormalizePhone(body.Phone)
 	if phone == "" {
 		phone = cfg.Garmin.Phone
 	}
 	if phone == "" {
 		writeErr(w, http.StatusBadRequest, "no phone number: set garmin.phone or enter one")
+		return
+	}
+	if err := CheckPhone("phone", phone); err != nil {
+		writeErr(w, http.StatusBadRequest, "%v", err)
 		return
 	}
 	// The relay recognises its own messages by garmin.phone: a session for

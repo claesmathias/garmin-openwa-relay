@@ -228,3 +228,64 @@ func TestAdminPlanLoginNeedsPlanPhone(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	assert.Contains(t, rec.Body.String(), `"configured":false`)
 }
+
+func TestCheckPhone(t *testing.T) {
+	for _, ok := range []string{"+32474294811", "+32 474 29 48 11", "+32 (474) 29-48-11", "+1.555.123.4567", "+4712345678"} {
+		assert.NoError(t, CheckPhone("phone", ok), ok)
+	}
+	for in, want := range map[string]string{
+		"":                  "is empty",
+		"0474294811":        "no country code",
+		"32474294811":       "no country code",
+		"0032474294811":     "write + instead of 00",
+		"+0474294811":       "not a valid international number",
+		"+3247429481100000": "not a valid international number",
+		"+32":               "not a valid international number",
+		"+32 474 abc":       "not a valid international number",
+		"+32+474294811":     "not a valid international number",
+	} {
+		err := CheckPhone("phone", in)
+		if assert.Error(t, err, in) {
+			assert.Contains(t, err.Error(), want, in)
+		}
+	}
+	assert.Equal(t, "+32474294811", NormalizePhone("  +32 (474) 29-48.11 "))
+}
+
+func TestValidateRejectsPhoneWithoutCountryCode(t *testing.T) {
+	cfg, err := Load(writeExampleConfig(t, "http://openwa:2785"))
+	require.NoError(t, err)
+
+	cfg.Garmin.Phone = "0474294811"
+	err = cfg.Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "garmin.phone")
+
+	cfg.Garmin.Phone = "+4712345678"
+	cfg.Plan.Phone = "474294811"
+	err = cfg.Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "plan.phone")
+}
+
+func TestLoadNormalizesPhones(t *testing.T) {
+	path := writeExampleConfig(t, "http://openwa:2785")
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	data = []byte(strings.Replace(string(data), `phone: "+4712345678"`, `phone: " +47 123 45 678 "`, 1))
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	cfg, err := Load(path)
+	require.NoError(t, err)
+	assert.Equal(t, "+4712345678", cfg.Garmin.Phone)
+}
+
+func TestAdminLoginRejectsPhoneWithoutCountryCode(t *testing.T) {
+	path := writeExampleConfig(t, "http://openwa:2785")
+	a := NewAdmin(path, AdminConfig{}, "test", nil, discardLog())
+	called := false
+	a.newAuth = func(string) garminLogin { called = true; return &fakeLogin{} }
+	rec := adminClient{t: t, h: a.Handler()}.do(http.MethodPost, "/api/garmin/login/request", map[string]string{"phone": "0474294811"})
+	assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "country code")
+	assert.False(t, called, "no SMS is requested for a bad number")
+}

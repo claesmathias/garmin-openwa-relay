@@ -2,7 +2,7 @@
 # Run "garmin-openwa-relay login" to authenticate with Garmin after editing this file.
 
 garmin:
-  # E.164 phone number registered with Garmin Messenger (the relay's own account).
+  # The relay's own Garmin Messenger account: + and country code, e.g. +32470123456.
   phone: "+4712345678"
   # The account's email address (optional, only shown on the admin page).
   email: ""
