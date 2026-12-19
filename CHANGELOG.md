@@ -2,6 +2,15 @@
 
 All notable changes to this project. Versions follow [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Admin page, *Plan* tab: the devices are listed in the card's own label/value rows
+  instead of a table, so everything lines up on one column, and nothing breaks mid-word
+  on a phone any more. The plan state is a green or red badge ("suspended" when it is).
+  Labels on all cards line up with the first line of their value.
+
 ## [0.6.1] - 2026-12-19
 
 ### Fixed

@@ -780,12 +780,20 @@ $("#otp-restart").addEventListener("click", () => {
 
 function yesNo(v) { return v ? "yes" : "no"; }
 
+// planStatus shows a device's plan state as a pill: green when the plan is
+// active and not suspended, red otherwise.
+function planStatus(d) {
+  const ok = d.status === "ACTIVE" && !d.suspended;
+  const text = d.suspended ? "suspended" : (d.status || "unknown").toLowerCase();
+  return h("span", { class: "pill " + (ok ? "ok" : "bad") }, text);
+}
+
+// The devices are listed in the card's own label/value grid, not in a
+// table, so their values line up with the rows above them at any width.
 function renderPlan(st) {
   const card = "card-plan";
-  const table = $("#plan-devices");
   const login = $("#plan-login");
   login.hidden = true;
-  table.hidden = true;
   if (!st.configured) {
     setCard(card, "", [["Plan account", "not set: enter plan.phone on the Config tab"]]);
     return;
@@ -807,16 +815,14 @@ function renderPlan(st) {
   }
   if (st.checked_at) rows.push(["Checked", ago(st.checked_at)]);
   if (!devices.length) rows.push(["Devices", "no inReach on this account"]);
+  devices.forEach((d, i) => {
+    rows.push(
+      [devices.length > 1 ? `Device ${i + 1}` : "Device", d.type || "inReach"],
+      ["IMEI", h("span", { class: "mono" }, d.imei || "—")],
+      ["Plan", planStatus(d)],
+      ["SOS only", yesNo(d.sos_only)]);
+  });
   setCard(card, devices.length ? (active ? "ok" : "bad") : "warn", rows);
-  if (devices.length) {
-    table.querySelector("tbody").replaceChildren(...devices.map((d) => h("tr", {},
-      h("td", {}, d.type || "inReach"),
-      h("td", {}, d.imei || "—"),
-      h("td", {}, d.status || "unknown"),
-      h("td", {}, yesNo(d.suspended)),
-      h("td", {}, yesNo(d.sos_only)))));
-    table.hidden = false;
-  }
 }
 
 async function loadPlan(force) {
