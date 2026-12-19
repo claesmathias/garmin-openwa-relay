@@ -2,7 +2,7 @@
 
 All notable changes to this project. Versions follow [semantic versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.6.2] - 2026-12-19
 
 ### Fixed
 
@@ -16,11 +16,6 @@ All notable changes to this project. Versions follow [semantic versioning](https
   *Status* shows each chat as a stacked block of label/value lines instead of columns that
   broke words mid-word. Form fields use 16 px text, so iOS Safari no longer zooms in when
   one gets focus.
-
-## [0.6.2] - 2026-12-19
-
-### Fixed
-
 - Admin page: the values in the Status and Plan cards line up. Every card, and the chat
   list on a phone, now uses one label width instead of sizing it to its own labels.
 
