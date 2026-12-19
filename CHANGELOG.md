@@ -2,6 +2,16 @@
 
 All notable changes to this project. Versions follow [semantic versioning](https://semver.org/).
 
+## [0.5.1] - 2026-12-19
+
+### Security
+
+- The image is based on Alpine 3.25 and upgrades the base image's own packages (busybox,
+  OpenSSL) when it is built, fixing 12 high-severity vulnerabilities the first scan of 0.5.0
+  found. One busybox `wget` FTP issue (CVE-2026-124747) has no fix in Alpine 3.25 yet and does
+  not affect the relay, which never runs `wget`; it is accepted in `.trivyignore.yaml` until
+  2027-01-31.
+
 ## [0.5.0] - 2026-12-19
 
 ### Added
@@ -98,6 +108,7 @@ First release of the WhatsApp relay, forked from
 `v0.1.x` are releases of the upstream e-mail relay; see
 [palchrb/garmin-messenger-relay](https://github.com/palchrb/garmin-messenger-relay).
 
+[0.5.1]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.2.0...v0.3.0
