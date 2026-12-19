@@ -10,6 +10,12 @@ All notable changes to this project. Versions follow [semantic versioning](https
   instead of a table, so everything lines up on one column, and nothing breaks mid-word
   on a phone any more. The plan state is a green or red badge ("suspended" when it is).
   Labels on all cards line up with the first line of their value.
+- Admin page on a phone (checked at 320–430 px, the iPhone widths): the page no longer
+  scrolls sideways. The header puts the title on one line and the state and buttons on the
+  next, and the round logo is no longer squashed. All five tabs fit. The *Chats* table on
+  *Status* shows each chat as a stacked block of label/value lines instead of columns that
+  broke words mid-word. Form fields use 16 px text, so iOS Safari no longer zooms in when
+  one gets focus.
 
 ## [0.6.1] - 2026-12-19
 

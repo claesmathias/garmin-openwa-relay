@@ -59,7 +59,7 @@ code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monosp
 }
 .brand { display: flex; align-items: center; gap: 12px; }
 .brand h1 .arrow { color: var(--muted); font-weight: 400; }
-.logo { width: 28px; height: 28px; border-radius: 8px; background: var(--accent); position: relative; }
+.logo { flex: none; width: 28px; height: 28px; border-radius: 8px; background: var(--accent); position: relative; }
 .logo::after { content: ""; position: absolute; inset: 9px; border-radius: 50%; background: var(--surface); }
 .sub { margin: 0; color: var(--muted); font-size: 12px; }
 .top-actions { display: flex; align-items: center; gap: 10px; }
@@ -200,6 +200,35 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid color-mix(i
   main { padding: 14px 14px 96px; }
   .rowedit, .rowedit.two { grid-template-columns: 1fr; }
   .loglist li { grid-template-columns: 1fr; gap: 2px; }
+
+  /* Header: the title on its own line, the state and buttons on a second one. */
+  .top { flex-wrap: wrap; gap: 10px; padding-top: 12px; padding-bottom: 12px; }
+  .brand, .top-actions { flex: 1 1 100%; min-width: 0; }
+  .top-actions .btn { flex: 1; }
+
+  /* All five tabs fit on a 375 px wide phone without scrolling. */
+  .tabs { gap: 0; scrollbar-width: none; }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tabs button { padding: 10px 8px; flex: 1 0 auto; }
+
+  /* Tables marked .cards show each row as a stacked block of label: value
+     lines; the labels come from the header (data-label, set in app.js). */
+  .table.cards thead { display: none; }
+  .table.cards, .table.cards tbody, .table.cards tr { display: block; }
+  .table.cards tr { padding: 10px 0; border-bottom: 1px solid var(--border); }
+  .table.cards tr:last-child { border-bottom: 0; }
+  .table.cards td {
+    display: grid; grid-template-columns: 76px 1fr; gap: 14px; align-items: baseline;
+    padding: 2px 0; border: 0; text-align: left; white-space: normal;
+  }
+  .table.cards td::before { content: attr(data-label); color: var(--muted); font-family: system-ui, -apple-system, sans-serif; font-size: 14px; }
+  .table.cards td:empty { display: none; }
+  .table.cards td:last-child { padding-top: 6px; }
+}
+
+/* iOS Safari zooms in on form fields with text under 16 px when they get focus. */
+@media (max-width: 640px), (pointer: coarse) {
+  input, select, textarea { font-size: 16px; }
 }
 .addrow { margin-top: 10px; }
 

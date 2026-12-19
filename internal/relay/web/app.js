@@ -248,6 +248,11 @@ function renderStatus(st) {
   if (st.alerts) rows.push(h("tr", {}, h("td", {}, "Alerts"), h("td", {}, "—"), h("td", {}, "—"), h("td", { class: "mono" }, st.alerts), h("td", {}, testBtn(st.alerts))));
   if (!rows.length) rows.push(h("tr", {}, h("td", { colspan: "5", class: "empty" }, "No chats configured.")));
   $("#chats tbody").replaceChildren(...rows);
+  // Label each cell with its column header, for the stacked phone layout.
+  const heads = [...document.querySelectorAll("#chats thead th")].map((th) => th.textContent);
+  for (const tr of document.querySelectorAll("#chats tbody tr")) {
+    [...tr.cells].forEach((td, i) => { if (heads[i] && td.colSpan === 1) td.dataset.label = heads[i]; });
+  }
 
   const phone = $("#otp-request [name=phone]");
   if (!phone.value && st.garmin.phone) phone.value = st.garmin.phone;
