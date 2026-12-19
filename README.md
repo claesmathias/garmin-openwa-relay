@@ -129,6 +129,19 @@ the example compose file, and swap `image:` for `build: .` in the `relay` servic
 
 To update: `docker compose pull && docker compose up -d`.
 
+### Security updates
+
+- Every Monday the latest release's image is rebuilt on the current Alpine packages and
+  republished under the same tags (`<version>`, `<major>.<minor>`, `<major>`, `latest`), so
+  fixes in ffmpeg, OpenSSL and the like arrive without a new release. Pull it as above, or let
+  a tool such as Watchtower do it.
+- Each published image is scanned with [Trivy](https://trivy.dev); the findings are in the
+  repository's *Security → Code scanning* tab, and a fixable critical or high vulnerability
+  fails the run.
+- [govulncheck](https://go.dev/doc/security/vuln/) checks the Go code on every push and weekly.
+- Dependabot proposes updates to Go modules, base images and GitHub Actions every week, and
+  security updates as soon as an advisory is published.
+
 ### Health checks
 
 `docker compose ps` shows each service's health:

@@ -11,6 +11,16 @@ All notable changes to this project. Versions follow [semantic versioning](https
   `localhost`), against DNS rebinding; it is required with `disable_auth` on a non-loopback
   address, and also restricts the host names when a password is set.
 
+### Security
+
+- The latest release's image is rebuilt every week on the current Alpine packages and
+  republished under the same tags, so security fixes ship without a release.
+- Images are scanned with Trivy after every build; findings go to the repository's code
+  scanning alerts, and fixable critical or high vulnerabilities fail the run.
+- govulncheck runs in CI and weekly.
+- `golang.org/x/net` 0.64.0 and `golang.org/x/crypto` 0.60.0 (GO-2026-7051, GO-2026-7052; the
+  relay did not call the affected code).
+
 ### Tests
 
 - Photos and voice notes are tested end to end in both directions: AVIF to JPEG with the
