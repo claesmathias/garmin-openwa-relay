@@ -245,6 +245,9 @@ func cmdStatus() {
 	if err := auth.Resume(ctx); err != nil {
 		fmt.Printf("FAIL\n  %v\n", err)
 		ok = false
+	} else if p := auth.Phone(); p != "" && !relay.SamePhone(p, cfg.Garmin.Phone) {
+		fmt.Printf("FAIL\n  the saved session is for %s, but garmin.phone is %s: run 'garmin-openwa-relay login'\n", p, cfg.Garmin.Phone)
+		ok = false
 	} else if _, err := gm.NewHermesAPI(auth).GetConversations(ctx, gm.WithLimit(1)); err != nil {
 		fmt.Printf("FAIL\n  %v\n", err)
 		ok = false

@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	gm "garmin-openwa-relay/internal/hermes"
 )
 
 // Config is the top-level configuration for garmin-openwa-relay.
@@ -29,6 +31,9 @@ type Config struct {
 type GarminConfig struct {
 	// Phone is the E.164 phone number registered with Garmin Messenger, e.g. "+4712345678".
 	Phone string `yaml:"phone"`
+	// Email is the Garmin account's email address. Optional, and only shown on
+	// the admin page: Garmin Messenger itself knows the account by its phone.
+	Email string `yaml:"email"`
 	// SessionDir is the directory where hermes_credentials.json is stored.
 	// Defaults to "./sessions".
 	SessionDir string `yaml:"session_dir"`
@@ -247,6 +252,10 @@ func (a AdminConfig) Check() error {
 	return nil
 }
 
+// SamePhone reports whether two phone numbers are the same, ignoring spaces,
+// dashes and the leading "+".
+func SamePhone(a, b string) bool { return gm.SamePhone(a, b) }
+
 // IsLoopbackListen reports whether a listen address only accepts local connections.
 func IsLoopbackListen(listen string) bool {
 	host, _, err := net.SplitHostPort(listen)
@@ -344,6 +353,9 @@ func (c *Config) normalize() {
 func (c *Config) Validate() error {
 	if c.Garmin.Phone == "" {
 		return fmt.Errorf("garmin.phone is required")
+	}
+	if e := c.Garmin.Email; e != "" && (!strings.Contains(e, "@") || strings.ContainsAny(e, " \t\r\n")) {
+		return fmt.Errorf("garmin.email %q is not an email address", e)
 	}
 	if c.OpenWA.URL == "" {
 		return fmt.Errorf("openwa.url is required")
@@ -467,6 +479,8 @@ const ExampleConfig = `# garmin-openwa-relay configuration
 garmin:
   # E.164 phone number registered with Garmin Messenger (the relay's own account).
   phone: "+4712345678"
+  # The account's email address (optional, only shown on the admin page).
+  email: ""
   # Directory where the Garmin session token is stored.
   session_dir: "./sessions"
 

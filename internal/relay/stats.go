@@ -54,6 +54,7 @@ func (s *stats) snapshot() TrafficStats {
 // RuntimeStatus is the live state of a running relay.
 type RuntimeStatus struct {
 	StartedAt         time.Time    `json:"started_at"`
+	Account           string       `json:"account,omitempty"` // the Garmin account the relay runs as`
 	GarminConnected   bool         `json:"garmin_connected"`
 	GarminDownSeconds int          `json:"garmin_down_seconds,omitempty"`
 	Health            string       `json:"health"` // ok, degraded or unhealthy, as /healthz
@@ -70,6 +71,9 @@ func (r *Relay) RuntimeStatus() RuntimeStatus {
 		GarminDownSeconds: h.DownSeconds,
 		Health:            h.Status,
 		Traffic:           r.stats.snapshot(),
+	}
+	if r.auth != nil {
+		st.Account = r.auth.Phone()
 	}
 	if r.ow != nil {
 		r.ow.mu.Lock()

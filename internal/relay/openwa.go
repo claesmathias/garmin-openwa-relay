@@ -447,6 +447,26 @@ func (c *OpenWA) DeleteWebhook(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodDelete, p, nil, nil)
 }
 
+// DeleteWebhooksByURL removes the configured session's webhooks that post to
+// hookURL, and returns how many it removed.
+func (c *OpenWA) DeleteWebhooksByURL(ctx context.Context, hookURL string) (int, error) {
+	hooks, err := c.ListWebhooks(ctx)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, h := range hooks {
+		if h.URL != hookURL {
+			continue
+		}
+		if err := c.DeleteWebhook(ctx, h.ID); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
+}
+
 // chatFilter limits deliveries to the given chats; nil means no filter.
 func chatFilter(chats []string) *WebhookFilters {
 	if len(chats) == 0 {

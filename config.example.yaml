@@ -4,6 +4,8 @@
 garmin:
   # E.164 phone number registered with Garmin Messenger (the relay's own account).
   phone: "+4712345678"
+  # The account's email address (optional, only shown on the admin page).
+  email: ""
   # Directory where the Garmin session token is stored.
   session_dir: "./sessions"
 

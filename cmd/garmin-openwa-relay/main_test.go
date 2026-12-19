@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -151,6 +152,20 @@ func TestCommands(t *testing.T) {
 	out, code = runMain(t, "status", "-config", missing)
 	assert.Equal(t, 1, code)
 	assert.Contains(t, out, "Run 'garmin-openwa-relay init'")
+
+	// A saved session for another account than garmin.phone fails the check.
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	example := strings.Replace(relay.ExampleConfig, `"http://openwa:2785"`, `"http://127.0.0.1:1"`, 1)
+	require.NoError(t, os.WriteFile(cfgPath, []byte(example), 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "sessions"), 0o700))
+	enc := base64.RawURLEncoding.EncodeToString
+	tok := enc([]byte(`{"alg":"none"}`)) + "." + enc([]byte(`{"sub":"+4799999999"}`)) + ".sig"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "sessions", "hermes_credentials.json"),
+		[]byte(`{"access_token":"`+tok+`","refresh_token":"r","instance_id":"i","expires_at":9999999999}`), 0o600))
+	out, code = runMain(t, "status", "-config", cfgPath)
+	assert.Equal(t, 1, code)
+	assert.Contains(t, out, "the saved session is for +4799999999, but garmin.phone is +4712345678")
 
 	// An invalid config stops "run" when there is no admin page to fix it on.
 	bad := filepath.Join(t.TempDir(), "config.yaml")

@@ -2,6 +2,31 @@
 
 All notable changes to this project. Versions follow [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- More detail in the logs: the Garmin account, device registration and token expiry when the
+  relay connects, a connection count with the downtime on each SignalR reconnect and the
+  uptime on each disconnect, the OpenWA session's name, ID, status and WhatsApp number, and a
+  line each time the Garmin token is refreshed.
+- Optional `garmin.email`: the Garmin account's email address, shown on the admin page
+  (Garmin Messenger knows the account only by its phone number).
+- The admin page is titled "Garmin ↔ WhatsApp Relay".
+
+### Fixed
+
+- Changing `garmin.phone` no longer leaves the relay running on the old account's Garmin
+  session. The relay refuses to start when the saved session is for another number, and asks
+  for a login with the new one. The admin page shows the session's real account next to the
+  configured number, warns when they differ and warns again when you save. `status` fails on
+  a mismatch too.
+- A token refresh by the running relay no longer overwrites a login for another account that
+  was just saved from the admin page.
+- Moving the relay to another OpenWA session, gateway or webhook URL removes its old webhook
+  once the relay restarts on the new settings. Before, the old session kept posting to the
+  relay.
+
 ## [0.5.1] - 2026-12-19
 
 ### Security

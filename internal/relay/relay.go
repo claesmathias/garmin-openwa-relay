@@ -267,7 +267,45 @@ func (r *Relay) senderLabel(from string) string {
 
 // Resume loads the saved Garmin session from disk.
 func (r *Relay) Resume(ctx context.Context) error {
-	return r.auth.Resume(ctx)
+	if err := r.auth.Resume(ctx); err != nil {
+		return err
+	}
+	return checkSessionAccount(r.auth.Phone(), r.cfg.Garmin.Phone)
+}
+
+// checkSessionAccount refuses a saved Garmin session for another account than
+// garmin.phone: the relay would run as one account while it recognises its
+// own messages by the other. An unknown session account passes.
+func checkSessionAccount(session, configured string) error {
+	if session == "" || SamePhone(session, configured) {
+		return nil
+	}
+	return fmt.Errorf("the saved Garmin session is for %s, but garmin.phone is %s: log in again with %s", session, configured, configured)
+}
+
+// garminSessionAttrs describes the Garmin session for the logs: the account,
+// this device's registration and when the current access token expires.
+func (r *Relay) garminSessionAttrs() []any {
+	phone, id, expires := r.auth.SessionInfo()
+	if phone == "" {
+		phone = r.cfg.Garmin.Phone
+	}
+	attrs := []any{"account", phone}
+	if id != "" {
+		attrs = append(attrs, "device", shortID(id))
+	}
+	if !expires.IsZero() {
+		attrs = append(attrs, "token_expires", expires.Format(time.RFC3339))
+	}
+	return attrs
+}
+
+// shortID keeps the start of a long identifier, enough to tell them apart.
+func shortID(id string) string {
+	if len(id) > 8 {
+		return id[:8] + "…"
+	}
+	return id
 }
 
 // Run connects both sides and blocks until ctx is cancelled.
@@ -276,16 +314,27 @@ func (r *Relay) Run(ctx context.Context) error {
 		r.alerter.Send(AlertSessionExpired, fmt.Sprintf("Garmin session invalid (%v). Run 'garmin-openwa-relay login'.", err))
 		return fmt.Errorf("connecting to Garmin Messenger: %w\n\nRun 'garmin-openwa-relay login' to authenticate", err)
 	}
-	r.log.Info("Connected to Garmin Messenger", "phone", r.cfg.Garmin.Phone)
+	r.log.Info("Connected to Garmin Messenger", r.garminSessionAttrs()...)
 
 	sessionID, err := r.ow.SessionID(ctx)
 	if err != nil {
 		return fmt.Errorf("finding OpenWA session %q: %w", r.cfg.OpenWA.Session, err)
 	}
-	if ready, detail, err := r.ow.Health(ctx); err != nil || !ready {
-		r.log.Warn("OpenWA session is not ready yet; messages will flow once it connects", "detail", detail, "error", err)
+	if s, err := r.ow.GetSession(ctx); err != nil {
+		r.log.Warn("OpenWA session is not ready yet; messages will flow once it connects", "session", r.cfg.OpenWA.Session, "error", err)
 	} else {
-		r.log.Info("OpenWA session ready", "detail", detail)
+		attrs := []any{"session", s.Name, "id", s.ID, "status", s.Status, "gateway", r.cfg.OpenWA.URL}
+		if s.Phone != "" {
+			attrs = append(attrs, "whatsapp", s.Phone)
+		}
+		if s.PushName != "" {
+			attrs = append(attrs, "name", s.PushName)
+		}
+		if s.Status == "ready" {
+			r.log.Info("OpenWA session ready", attrs...)
+		} else {
+			r.log.Warn("OpenWA session is not ready yet; messages will flow once it connects", attrs...)
+		}
 	}
 
 	if err := r.startWebhookServer(ctx, sessionID); err != nil {
@@ -312,8 +361,18 @@ func (r *Relay) Run(ctx context.Context) error {
 
 	var disconnectMu sync.Mutex
 	var disconnectTimer *time.Timer
+	var connects int
+	var openedAt, closedAt time.Time
 	r.sr.OnOpen(func() {
-		r.log.Info("SignalR connected")
+		disconnectMu.Lock()
+		connects++
+		attrs := append([]any{"connection", connects}, r.garminSessionAttrs()...)
+		if !closedAt.IsZero() {
+			attrs = append(attrs, "down_for", time.Since(closedAt).Round(time.Second).String())
+		}
+		openedAt = time.Now()
+		disconnectMu.Unlock()
+		r.log.Info("SignalR connected", attrs...)
 		r.health.setConnected(true)
 		disconnectMu.Lock()
 		if disconnectTimer != nil {
@@ -323,7 +382,14 @@ func (r *Relay) Run(ctx context.Context) error {
 		disconnectMu.Unlock()
 	})
 	r.sr.OnClose(func() {
-		r.log.Warn("SignalR disconnected — will reconnect automatically")
+		disconnectMu.Lock()
+		closedAt = time.Now()
+		var upFor string
+		if !openedAt.IsZero() {
+			upFor = closedAt.Sub(openedAt).Round(time.Second).String()
+		}
+		disconnectMu.Unlock()
+		r.log.Warn("SignalR disconnected — will reconnect automatically", "connection", connects, "connected_for", upFor)
 		r.health.setConnected(false)
 		disconnectMu.Lock()
 		if disconnectTimer == nil {

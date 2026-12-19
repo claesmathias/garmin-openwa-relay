@@ -58,6 +58,7 @@ code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monosp
   padding: 14px 24px; background: var(--surface); border-bottom: 1px solid var(--border);
 }
 .brand { display: flex; align-items: center; gap: 12px; }
+.brand h1 .arrow { color: var(--muted); font-weight: 400; }
 .logo { width: 28px; height: 28px; border-radius: 8px; background: var(--accent); position: relative; }
 .logo::after { content: ""; position: absolute; inset: 9px; border-radius: 50%; background: var(--surface); }
 .sub { margin: 0; color: var(--muted); font-size: 12px; }
@@ -185,6 +186,7 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid color-mix(i
 #config-msg { margin-right: auto; color: var(--muted); }
 #config-msg.bad, #login-msg.bad { color: var(--bad); }
 #config-msg.ok, #login-msg.ok { color: var(--ok); }
+#config-msg.warn { color: var(--warn); }
 
 #toast {
   position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); max-width: 90vw;

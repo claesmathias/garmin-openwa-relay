@@ -444,7 +444,18 @@ func (a *HermesAuth) refreshHermesTokenLocked(ctx context.Context) error {
 		return fmt.Errorf("decoding refresh response: %w", err)
 	}
 
+	// The admin page may have just logged another account in to the same
+	// session directory: keep our refreshed token in memory, but do not
+	// overwrite that newer login before the relay restarts on it.
+	if saved := SessionPhone(a.SessionDir); a.SessionDir != "" && saved != "" &&
+		!SamePhone(saved, TokenPhone(reg.AccessAndRefreshToken.AccessToken)) {
+		a.logger.Warn("The saved Garmin session is now for another account; not overwriting it", "saved", saved)
+		a.setCredentials(reg.InstanceID, &reg.AccessAndRefreshToken)
+		return nil
+	}
 	a.storeCredentials(reg.InstanceID, &reg.AccessAndRefreshToken)
+	a.logger.Info("Garmin token refreshed", "account", TokenPhone(a.AccessToken),
+		"token_expires", time.Unix(int64(a.ExpiresAt), 0).UTC().Format(time.RFC3339))
 	return nil
 }
 
@@ -464,10 +475,7 @@ func (a *HermesAuth) AccessTokenFactory(ctx context.Context) (string, error) {
 
 // storeCredentials saves the access/refresh tokens to memory and disk.
 func (a *HermesAuth) storeCredentials(instanceID string, tokens *AccessAndRefreshToken) {
-	a.AccessToken = tokens.AccessToken
-	a.RefreshToken = tokens.RefreshToken
-	a.InstanceID = instanceID
-	a.ExpiresAt = float64(time.Now().Unix()) + float64(tokens.ExpiresIn)
+	a.setCredentials(instanceID, tokens)
 
 	credsPath := a.credsPath()
 	if credsPath == "" {
@@ -491,6 +499,14 @@ func (a *HermesAuth) storeCredentials(instanceID string, tokens *AccessAndRefres
 	} else {
 		a.logger.Debug("Saved credentials", "path", credsPath)
 	}
+}
+
+// setCredentials keeps the access/refresh tokens in memory only.
+func (a *HermesAuth) setCredentials(instanceID string, tokens *AccessAndRefreshToken) {
+	a.AccessToken = tokens.AccessToken
+	a.RefreshToken = tokens.RefreshToken
+	a.InstanceID = instanceID
+	a.ExpiresAt = float64(time.Now().Unix()) + float64(tokens.ExpiresIn)
 }
 
 func (a *HermesAuth) credsPath() string {

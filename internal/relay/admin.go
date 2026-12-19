@@ -43,12 +43,16 @@ type Admin struct {
 	started      time.Time
 	restart      chan struct{}
 
-	mu        sync.Mutex
-	relay     *Relay
-	state     string // starting, running, stopped
-	lastErr   string
-	savedAt   time.Time // last config save from the page
-	probe     *openWAProbe
+	mu      sync.Mutex
+	relay   *Relay
+	state   string // starting, running, stopped
+	lastErr string
+	savedAt time.Time // last config save from the page
+	probe   *openWAProbe
+	// oldHook is the webhook registration a saved config left behind (another
+	// OpenWA session, gateway or webhook URL); it is removed once a relay runs
+	// with the new settings.
+	oldHook   *OpenWAConfig
 	probeAt   time.Time
 	login     *pendingLogin
 	probeOnce sync.Mutex // one OpenWA probe at a time
@@ -142,6 +146,38 @@ func (a *Admin) SetRunning(r *Relay) {
 	defer a.mu.Unlock()
 	a.relay, a.state, a.lastErr = r, "running", ""
 	a.probeAt = time.Time{}
+	if old := a.oldHook; old != nil && r != nil {
+		a.oldHook = nil
+		if hookMoved(old, &r.cfg.OpenWA) {
+			go a.removeOldWebhook(*old)
+		}
+	}
+}
+
+// hookMoved reports whether the relay's webhook registration under old is
+// no longer the one cur registers.
+func hookMoved(old, cur *OpenWAConfig) bool {
+	if !old.Webhook.Register || old.Webhook.URL == "" {
+		return false
+	}
+	return !cur.Webhook.Register || old.URL != cur.URL || old.Session != cur.Session || old.Webhook.URL != cur.Webhook.URL
+}
+
+// removeOldWebhook deletes the relay's webhook from a previous OpenWA session
+// so that session stops posting its messages to the relay.
+func (a *Admin) removeOldWebhook(old OpenWAConfig) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ow := NewOpenWA(old, a.log)
+	n, err := ow.DeleteWebhooksByURL(ctx, old.Webhook.URL)
+	if err != nil {
+		a.log.Warn("Could not remove the relay's webhook from the previous OpenWA session; remove it in the OpenWA dashboard",
+			"session", old.Session, "url", old.Webhook.URL, "error", err)
+		return
+	}
+	if n > 0 {
+		a.log.Info("Removed the relay's webhook from the previous OpenWA session", "session", old.Session, "url", old.Webhook.URL)
+	}
 }
 
 // SetStopped reports that the relay stopped, with the reason if it failed.
@@ -317,8 +353,13 @@ type adminStatus struct {
 	Relay         *RuntimeStatus `json:"relay,omitempty"`
 	Garmin        struct {
 		Phone        string `json:"phone"`
+		Email        string `json:"email,omitempty"`
 		SessionSaved bool   `json:"session_saved"`
-		LoginPending bool   `json:"login_pending"`
+		// SessionPhone is the account the saved session belongs to, if known.
+		SessionPhone string `json:"session_phone,omitempty"`
+		// SessionMismatch is set when that is not garmin.phone: log in again.
+		SessionMismatch bool `json:"session_mismatch"`
+		LoginPending    bool `json:"login_pending"`
 	} `json:"garmin"`
 	OpenWA struct {
 		URL     string       `json:"url"`
@@ -375,9 +416,13 @@ func (a *Admin) handleStatus(w http.ResponseWriter, r *http.Request) {
 		rs := rl.RuntimeStatus()
 		st.Relay = &rs
 	}
-	st.Garmin.Phone = cfg.Garmin.Phone
+	st.Garmin.Phone, st.Garmin.Email = cfg.Garmin.Phone, cfg.Garmin.Email
 	_, statErr := os.Stat(filepath.Join(sessionDirOf(cfg), "hermes_credentials.json"))
 	st.Garmin.SessionSaved = statErr == nil
+	if st.Garmin.SessionSaved {
+		st.Garmin.SessionPhone = gm.SessionPhone(sessionDirOf(cfg))
+		st.Garmin.SessionMismatch = st.Garmin.SessionPhone != "" && !SamePhone(st.Garmin.SessionPhone, cfg.Garmin.Phone)
+	}
 	st.OpenWA.URL, st.OpenWA.Session = cfg.OpenWA.URL, cfg.OpenWA.Session
 	st.Webhook.URL, st.Webhook.Listen, st.Webhook.Register = cfg.OpenWA.Webhook.URL, cfg.OpenWA.Webhook.Listen, cfg.OpenWA.Webhook.Register
 	st.Mappings, st.Routes = cfg.Mappings, cfg.Routes
@@ -586,15 +631,35 @@ func (a *Admin) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnprocessableEntity, "%v", err)
 		return
 	}
+	before, _ := Load(a.path)
 	if err := writeConfigPreserving(a.path, next); err != nil {
 		writeErr(w, http.StatusInternalServerError, "writing config: %v", err)
 		return
 	}
 	a.mu.Lock()
 	a.savedAt = time.Now()
+	// Remember the registration that is live now; later saves before a
+	// restart do not change which one OpenWA has.
+	if a.oldHook == nil && before != nil {
+		live := before.OpenWA
+		if a.relay != nil {
+			live = a.relay.cfg.OpenWA
+		}
+		a.oldHook = &live
+	}
 	a.mu.Unlock()
 	a.log.Info("Config saved from the admin page", "path", a.path)
-	writeJSON(w, http.StatusOK, map[string]any{"saved": true, "restart_needed": true})
+	resp := map[string]any{"saved": true, "restart_needed": true}
+	// A new garmin.phone needs a Garmin login for that account before the
+	// relay can run with it.
+	// Load resolves a relative session_dir against the config file.
+	if saved, err := Load(a.path); err == nil {
+		if sp := gm.SessionPhone(sessionDirOf(saved)); sp != "" && !SamePhone(sp, saved.Garmin.Phone) {
+			resp["login_needed"] = true
+			resp["session_phone"] = sp
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func roundTrip(cfg Config) (Config, error) {
@@ -763,15 +828,6 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 // Garmin login and test messages
 // ---------------------------------------------------------------------------
 
-func phoneDigits(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r >= '0' && r <= '9' {
-			return r
-		}
-		return -1
-	}, s)
-}
-
 func (a *Admin) handleLoginRequest(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Phone string `json:"phone"`
@@ -795,7 +851,7 @@ func (a *Admin) handleLoginRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	// The relay recognises its own messages by garmin.phone: a session for
 	// another number would make it echo what it sends.
-	if cfg.Garmin.Phone != "" && phoneDigits(phone) != phoneDigits(cfg.Garmin.Phone) {
+	if cfg.Garmin.Phone != "" && !SamePhone(phone, cfg.Garmin.Phone) {
 		writeErr(w, http.StatusBadRequest, "%s is not garmin.phone (%s): change garmin.phone on the Config tab first", phone, cfg.Garmin.Phone)
 		return
 	}

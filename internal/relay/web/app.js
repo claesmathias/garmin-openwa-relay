@@ -113,6 +113,12 @@ function renderBanners(st) {
       h("p", {}, "The relay is stopped" + (st.error ? ": " + st.error : ".")),
       h("button", { type: "button", class: "btn small", onclick: restart }, "Restart relay")));
   }
+  if (st.garmin.session_mismatch || (st.relay && st.relay.account && st.garmin.phone && digits(st.relay.account) !== digits(st.garmin.phone))) {
+    const acct = (st.relay && st.relay.account) || st.garmin.session_phone;
+    items.push(h("div", { class: "banner bad" },
+      h("p", {}, `The Garmin session is for ${acct}, but the configured phone number is ${st.garmin.phone}. Log in with ${st.garmin.phone} to switch accounts.`),
+      h("button", { type: "button", class: "btn small", onclick: () => showTab("login") }, "Log in")));
+  }
   if (st.state === "stopped" && !st.garmin.session_saved) {
     items.push(h("div", { class: "banner warn" },
       h("p", {}, "No Garmin session is saved yet. Log in to Garmin Messenger first."),
@@ -126,9 +132,11 @@ function renderBanners(st) {
   box.replaceChildren(...items);
 }
 
+function digits(s) { return String(s || "").replace(/\D/g, ""); }
+
 function renderStatus(st) {
   lastStatus = st;
-  $("#version").textContent = `version ${st.version} · up ${duration(st.uptime_seconds)}`;
+  $("#version").textContent = `garmin-openwa-relay ${st.version} · up ${duration(st.uptime_seconds)}`;
 
   const pill = $("#state-pill");
   const relay = st.relay;
@@ -157,8 +165,10 @@ function renderStatus(st) {
   }
   setCard("card-garmin", gLevel, [
     ["State", gState],
-    ["Account", st.garmin.phone || "—"],
-    ["Session", st.garmin.session_saved ? "Saved" : "None (log in)"],
+    ["Account", (relay && relay.account) || st.garmin.session_phone || st.garmin.phone || "—"],
+    ["Configured phone", st.garmin.phone || "—"],
+    st.garmin.email && ["Email", st.garmin.email],
+    ["Session", !st.garmin.session_saved ? "None (log in)" : st.garmin.session_mismatch ? `For ${st.garmin.session_phone}: log in again` : "Saved"],
     relay && ["Relay started", ago(relay.started_at)],
   ]);
 
@@ -317,6 +327,7 @@ const AUTH_HEADERS = ["Authorization", "CF-Access-Client-Id", "CF-Access-Client-
 const SECTIONS = [
   { title: "Garmin", key: "garmin", fields: [
     { key: "phone", label: "Phone number", help: "The relay's Garmin Messenger account, E.164 (e.g. +4712345678)." },
+    { key: "email", label: "Account email", help: "Optional. The Garmin account's email address, shown on this page only." },
     { key: "session_dir", label: "Session directory", help: "Where the Garmin login is stored." },
   ] },
   { title: "OpenWA", key: "openwa", fields: [
@@ -538,10 +549,12 @@ $("#config-form").addEventListener("submit", async (e) => {
   btn.disabled = true;
   configMsg("Saving…");
   try {
-    await api("PUT", "/api/config", collectConfig());
-    configMsg("Saved. Restart the relay to apply it.", "ok");
+    const res = await api("PUT", "/api/config", collectConfig());
+    const msg = res && res.login_needed
+      ? `Saved. The Garmin session is for ${res.session_phone}: log in with the new phone number on the Garmin login tab (the relay restarts by itself).`
+      : "Saved. Restart the relay to apply it.";
     await loadConfig();
-    configMsg("Saved. Restart the relay to apply it.", "ok");
+    configMsg(msg, res && res.login_needed ? "warn" : "ok");
     refreshStatus(true);
   } catch (err) {
     configMsg(err.message, "bad");

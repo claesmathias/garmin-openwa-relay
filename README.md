@@ -283,7 +283,7 @@ the logged `from` value.
 See [config.example.yaml](config.example.yaml). The main sections are:
 
 ```yaml
-garmin:   { phone: "+4712345678", session_dir: "./sessions" }   # in Docker: /data/sessions
+garmin:   { phone: "+4712345678", email: "", session_dir: "./sessions" }   # in Docker: /data/sessions; email is optional, shown on the admin page
 openwa:
   url: "http://openwa:2785"
   api_key: "..."                 # operator role
