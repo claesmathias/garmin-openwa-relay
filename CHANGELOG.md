@@ -2,7 +2,7 @@
 
 All notable changes to this project. Versions follow [semantic versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.5.2] - 2026-12-19
 
 ### Added
 
@@ -133,6 +133,7 @@ First release of the WhatsApp relay, forked from
 `v0.1.x` are releases of the upstream e-mail relay; see
 [palchrb/garmin-messenger-relay](https://github.com/palchrb/garmin-messenger-relay).
 
+[0.5.2]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.3.0...v0.4.0
