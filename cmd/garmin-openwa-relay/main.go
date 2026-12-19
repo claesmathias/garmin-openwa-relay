@@ -46,6 +46,10 @@ func main() {
 		cmdLogin()
 	case "logout":
 		cmdLogout()
+	case "plan-login":
+		cmdPlanLogin()
+	case "plan":
+		cmdPlan()
 	case "run":
 		cmdRun()
 	case "status":
@@ -75,6 +79,8 @@ Commands:
   init           Write an example config.yaml
   login          Authenticate with Garmin Messenger via SMS code
   logout         Remove the saved Garmin session
+  plan-login     Log in the plan account (plan.phone) via SMS code, in its own session
+  plan           Show the inReach service plan of the plan account
   run            Start the relay (default command)
   status         Check the Garmin session and the OpenWA session/webhook
   test-whatsapp  Send a test message to every mapped WhatsApp chat
@@ -210,6 +216,81 @@ func cmdLogin() {
 	}
 	fmt.Println("Login successful! Session saved to", dir)
 	fmt.Println("Run 'garmin-openwa-relay run' to start relaying.")
+}
+
+// cmdPlanLogin logs in plan.phone into plan.session_dir. It never touches the
+// relay's own session in garmin.session_dir.
+func cmdPlanLogin() {
+	cfg := loadConfig(false)
+	if cfg.Plan.Phone == "" {
+		fmt.Fprintln(os.Stderr, "plan.phone is not set in the config")
+		os.Exit(1)
+	}
+	if err := cfg.CheckPlanConfig(); err != nil {
+		fmt.Fprintf(os.Stderr, "Invalid config: %v\n", err)
+		os.Exit(1)
+	}
+	ctx := context.Background()
+	dir := cfg.Plan.SessionDir
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		fmt.Fprintf(os.Stderr, "Error creating session directory: %v\n", err)
+		os.Exit(1)
+	}
+	auth := gm.NewHermesAuth(gm.WithSessionDir(dir))
+	fmt.Printf("Requesting SMS code for %s (plan account)...\n", cfg.Plan.Phone)
+	otpReq, err := auth.RequestOTP(ctx, cfg.Plan.Phone, "Garmin OpenWA Relay (plan)")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error requesting code: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("A 6-digit code has been sent to %s.\nEnter code: ", cfg.Plan.Phone)
+	scanner := bufio.NewScanner(os.Stdin)
+	if !scanner.Scan() {
+		os.Exit(1)
+	}
+	if err := auth.ConfirmOTP(ctx, otpReq, strings.TrimSpace(scanner.Text())); err != nil {
+		fmt.Fprintf(os.Stderr, "Error confirming code: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("Plan login successful! Session saved to", dir)
+	fmt.Println("Run 'garmin-openwa-relay plan' to see the plan.")
+}
+
+// cmdPlan prints the service plan of the plan account.
+func cmdPlan() {
+	cfg := loadConfig(false)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	st, err := relay.CheckPlan(ctx, cfg, slog.Default())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Invalid config: %v\n", err)
+		os.Exit(1)
+	}
+	if !st.Configured {
+		fmt.Println("No plan account: set plan.phone in the config.")
+		return
+	}
+	fmt.Println("Plan account ...", st.Phone)
+	if st.Error != "" {
+		fmt.Println("FAIL\n ", st.Error)
+		os.Exit(1)
+	}
+	if len(st.Devices) == 0 {
+		fmt.Println("No inReach device on this account.")
+	}
+	for _, d := range st.Devices {
+		state := d.Status
+		if d.Suspended {
+			state += ", suspended"
+		}
+		if d.SOSOnly {
+			state += ", SOS only"
+		}
+		fmt.Printf("%s IMEI %s ... %s\n", d.Type, d.IMEI, state)
+	}
+	if v, ok := st.Capabilities["PREMIUM_MESSAGING"]; ok {
+		fmt.Println("Premium messaging ...", map[bool]string{true: "yes", false: "no"}[v])
+	}
 }
 
 func cmdLogout() {

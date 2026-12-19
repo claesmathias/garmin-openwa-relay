@@ -56,7 +56,9 @@ type Admin struct {
 	oldHook   *OpenWAConfig
 	probeAt   time.Time
 	login     *pendingLogin
-	probeOnce sync.Mutex // one OpenWA probe at a time
+	planLogin *pendingLogin // the plan account's login, see PlanConfig
+	probeOnce sync.Mutex    // one OpenWA probe at a time
+	plan      *planChecker
 
 	// Swappable for tests.
 	newAuth func(dir string) garminLogin
@@ -100,6 +102,7 @@ func NewAdmin(path string, cfg AdminConfig, version string, logs *LogBuffer, log
 		newAuth: func(dir string) garminLogin {
 			return gm.NewHermesAuth(gm.WithSessionDir(dir), gm.WithLogger(log))
 		},
+		plan: newPlanChecker(log),
 	}
 }
 
@@ -234,6 +237,9 @@ func (a *Admin) Handler() http.Handler {
 	mux.HandleFunc("POST /api/traffic/reset-fails", a.handleResetFails)
 	mux.HandleFunc("POST /api/garmin/login/request", a.handleLoginRequest)
 	mux.HandleFunc("POST /api/garmin/login/confirm", a.handleLoginConfirm)
+	mux.HandleFunc("GET /api/plan", a.handlePlan)
+	mux.HandleFunc("POST /api/plan/login/request", a.handlePlanLoginRequest)
+	mux.HandleFunc("POST /api/plan/login/confirm", a.handlePlanLoginConfirm)
 	mux.HandleFunc("POST /api/test-whatsapp", a.handleTestWhatsApp)
 	return a.guard(mux)
 }
@@ -958,53 +964,133 @@ func (a *Admin) handleLoginRequest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "%s is not garmin.phone (%s): change garmin.phone on the Config tab first", phone, cfg.Garmin.Phone)
 		return
 	}
-	dir := sessionDirOf(cfg)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		writeErr(w, http.StatusInternalServerError, "creating %s: %v", dir, err)
-		return
-	}
-	auth := a.newAuth(dir)
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
-	req, err := auth.RequestOTP(ctx, phone, "Garmin OpenWA Relay")
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, "requesting the SMS code: %v", err)
+	p := a.requestCode(w, r, phone, sessionDirOf(cfg), "Garmin OpenWA Relay")
+	if p == nil {
 		return
 	}
 	a.mu.Lock()
-	a.login = &pendingLogin{auth: auth, req: req, phone: phone, expires: time.Now().Add(10 * time.Minute)}
+	a.login = p
 	a.mu.Unlock()
 	a.log.Info("Garmin login: SMS code requested from the admin page", "phone", phone)
 	writeJSON(w, http.StatusOK, map[string]string{"phone": phone})
 }
 
-func (a *Admin) handleLoginConfirm(w http.ResponseWriter, r *http.Request) {
+// requestCode asks Garmin to send an SMS code to phone for a login whose
+// session goes to dir. It writes the error response and returns nil on failure.
+func (a *Admin) requestCode(w http.ResponseWriter, r *http.Request, phone, dir, deviceName string) *pendingLogin {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		writeErr(w, http.StatusInternalServerError, "creating %s: %v", dir, err)
+		return nil
+	}
+	auth := a.newAuth(dir)
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	req, err := auth.RequestOTP(ctx, phone, deviceName)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "requesting the SMS code: %v", err)
+		return nil
+	}
+	return &pendingLogin{auth: auth, req: req, phone: phone, expires: time.Now().Add(10 * time.Minute)}
+}
+
+// confirmCode completes the pending login *slot with the code in the request
+// body. It writes the error response and returns nil on failure.
+func (a *Admin) confirmCode(w http.ResponseWriter, r *http.Request, slot **pendingLogin) *pendingLogin {
 	var body struct {
 		Code string `json:"code"`
 	}
 	if err := readJSON(r, w, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad JSON: %v", err)
-		return
+		return nil
 	}
 	a.mu.Lock()
-	p := a.login
+	p := *slot
 	a.mu.Unlock()
 	if p == nil || time.Now().After(p.expires) {
 		writeErr(w, http.StatusConflict, "no SMS code pending; request a new one")
-		return
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	if err := p.auth.ConfirmOTP(ctx, p.req, strings.TrimSpace(body.Code)); err != nil {
 		writeErr(w, http.StatusBadRequest, "confirming the code: %v", err)
-		return
+		return nil
 	}
 	a.mu.Lock()
-	a.login = nil
+	if *slot == p {
+		*slot = nil
+	}
 	a.mu.Unlock()
+	return p
+}
+
+func (a *Admin) handleLoginConfirm(w http.ResponseWriter, r *http.Request) {
+	p := a.confirmCode(w, r, &a.login)
+	if p == nil {
+		return
+	}
 	a.log.Info("Garmin login successful from the admin page; restarting the relay", "phone", p.phone)
 	a.requestRestart()
 	writeJSON(w, http.StatusOK, map[string]any{"logged_in": true, "restarting": true})
+}
+
+// ---------------------------------------------------------------------------
+// Service plan of the plan account
+// ---------------------------------------------------------------------------
+
+// planConfig loads the config and checks that the plan check can use it.
+func (a *Admin) planConfig(w http.ResponseWriter) (*Config, bool) {
+	cfg, err := Load(a.path)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "%v", err)
+		return nil, false
+	}
+	if err := cfg.Plan.check(sessionDirOf(cfg)); err != nil {
+		writeErr(w, http.StatusUnprocessableEntity, "%v", err)
+		return nil, false
+	}
+	return cfg, true
+}
+
+func (a *Admin) handlePlan(w http.ResponseWriter, r *http.Request) {
+	cfg, ok := a.planConfig(w)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	writeJSON(w, http.StatusOK, a.plan.Status(ctx, cfg.Plan, r.URL.Query().Get("refresh") != ""))
+}
+
+func (a *Admin) handlePlanLoginRequest(w http.ResponseWriter, r *http.Request) {
+	cfg, ok := a.planConfig(w)
+	if !ok {
+		return
+	}
+	if cfg.Plan.Phone == "" {
+		writeErr(w, http.StatusBadRequest, "set plan.phone on the Config tab first")
+		return
+	}
+	p := a.requestCode(w, r, cfg.Plan.Phone, cfg.Plan.SessionDir, "Garmin OpenWA Relay (plan)")
+	if p == nil {
+		return
+	}
+	a.mu.Lock()
+	a.planLogin = p
+	a.mu.Unlock()
+	a.log.Info("Plan login: SMS code requested from the admin page", "phone", p.phone)
+	writeJSON(w, http.StatusOK, map[string]string{"phone": p.phone})
+}
+
+func (a *Admin) handlePlanLoginConfirm(w http.ResponseWriter, r *http.Request) {
+	p := a.confirmCode(w, r, &a.planLogin)
+	if p == nil {
+		return
+	}
+	// The relay keeps running: this login has its own session.
+	a.plan.reset()
+	a.log.Info("Plan login successful from the admin page", "phone", p.phone)
+	writeJSON(w, http.StatusOK, map[string]any{"logged_in": true})
 }
 
 func (a *Admin) handleTestWhatsApp(w http.ResponseWriter, r *http.Request) {

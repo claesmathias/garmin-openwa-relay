@@ -17,6 +17,7 @@ import (
 // Config is the top-level configuration for garmin-openwa-relay.
 type Config struct {
 	Garmin     GarminConfig     `yaml:"garmin"`
+	Plan       PlanConfig       `yaml:"plan"`
 	OpenWA     OpenWAConfig     `yaml:"openwa"`
 	Mappings   []Mapping        `yaml:"mappings"`
 	Routes     []Route          `yaml:"routes"`
@@ -36,6 +37,18 @@ type GarminConfig struct {
 	Email string `yaml:"email"`
 	// SessionDir is the directory where hermes_credentials.json is stored.
 	// Defaults to "./sessions".
+	SessionDir string `yaml:"session_dir"`
+}
+
+// PlanConfig names the Garmin account whose inReach service plan the admin
+// page shows: usually the account of the inReach that writes to the relay.
+// It has its own login and session, kept apart from the relay's.
+type PlanConfig struct {
+	// Phone is the E.164 phone number of that Garmin account. Empty turns the
+	// plan check off.
+	Phone string `yaml:"phone"`
+	// SessionDir is where its login is stored. It must differ from
+	// garmin.session_dir. Defaults to "./plan-session".
 	SessionDir string `yaml:"session_dir"`
 }
 
@@ -275,6 +288,7 @@ var chatIDRegexp = regexp.MustCompile(`^(\d+(-\d+)?@(c|g)\.us|\d+@lid)$`)
 func DefaultConfig() Config {
 	return Config{
 		Garmin: GarminConfig{SessionDir: "./sessions"},
+		Plan:   PlanConfig{SessionDir: "./plan-session"},
 		OpenWA: OpenWAConfig{
 			URL:        "http://127.0.0.1:2785",
 			MaxMediaMB: 5,
@@ -305,15 +319,18 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("parsing config file %s: %w", path, err)
 	}
 
-	// Resolve relative session_dir against the config file's directory.
-	if cfg.Garmin.SessionDir != "" && !filepath.IsAbs(cfg.Garmin.SessionDir) {
-		cfg.Garmin.SessionDir = filepath.Join(filepath.Dir(path), cfg.Garmin.SessionDir)
+	// Resolve relative session directories against the config file's directory.
+	for _, dir := range []*string{&cfg.Garmin.SessionDir, &cfg.Plan.SessionDir} {
+		if *dir != "" && !filepath.IsAbs(*dir) {
+			*dir = filepath.Join(filepath.Dir(path), *dir)
+		}
 	}
 	cfg.normalize()
 	return &cfg, nil
 }
 
 func (c *Config) normalize() {
+	c.Plan.Phone = strings.TrimSpace(c.Plan.Phone)
 	c.OpenWA.URL = strings.TrimRight(strings.TrimSpace(c.OpenWA.URL), "/")
 	c.OpenWA.Session = strings.TrimSpace(c.OpenWA.Session)
 	c.OpenWA.Webhook.URL = strings.TrimSpace(c.OpenWA.Webhook.URL)
@@ -356,6 +373,9 @@ func (c *Config) Validate() error {
 	}
 	if e := c.Garmin.Email; e != "" && (!strings.Contains(e, "@") || strings.ContainsAny(e, " \t\r\n")) {
 		return fmt.Errorf("garmin.email %q is not an email address", e)
+	}
+	if err := c.Plan.check(c.Garmin.SessionDir); err != nil {
+		return err
 	}
 	if c.OpenWA.URL == "" {
 		return fmt.Errorf("openwa.url is required")
@@ -431,6 +451,31 @@ func (c *Config) Validate() error {
 	return c.Admin.Check()
 }
 
+// check validates the plan section. relayDir is garmin.session_dir: the two
+// logins must never share a session file.
+func (p PlanConfig) check(relayDir string) error {
+	if p.Phone == "" {
+		return nil
+	}
+	if !phoneLike.MatchString(p.Phone) {
+		return fmt.Errorf("plan.phone %q is not a phone number (E.164, e.g. +4712345678)", p.Phone)
+	}
+	if p.SessionDir == "" {
+		return fmt.Errorf("plan.session_dir is required when plan.phone is set")
+	}
+	if samePath(p.SessionDir, relayDir) {
+		return fmt.Errorf("plan.session_dir must differ from garmin.session_dir: the relay and the plan check keep separate sessions")
+	}
+	return nil
+}
+
+func samePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
 var phoneLike = regexp.MustCompile(`^\+?[0-9][0-9 ()-]{5,}$`)
 
 // normalizeChatID accepts a WhatsApp chat ID, or a phone number with or
@@ -483,6 +528,14 @@ garmin:
   email: ""
   # Directory where the Garmin session token is stored.
   session_dir: "./sessions"
+
+# Optional: show the inReach service plan of a Garmin account on the admin page's
+# Plan tab (active or suspended, SOS only, premium messaging). Usually the account
+# of the inReach that writes to the relay, not the relay's own. It has its own
+# login ("garmin-openwa-relay plan-login" or the Plan tab) and session directory.
+# plan:
+#   phone: "+4798765432"
+#   session_dir: "./plan-session"
 
 openwa:
   # OpenWA gateway (github.com/rmyndharis/OpenWA).

@@ -28,6 +28,7 @@
   <button type="button" role="tab" data-tab="status" aria-selected="true">Status</button>
   <button type="button" role="tab" data-tab="config" aria-selected="false">Config</button>
   <button type="button" role="tab" data-tab="login" aria-selected="false">Garmin login</button>
+  <button type="button" role="tab" data-tab="plan" aria-selected="false">Plan</button>
   <button type="button" role="tab" data-tab="logs" aria-selected="false">Logs</button>
 </nav>
 
@@ -112,6 +113,41 @@
         </div>
       </form>
       <p id="login-msg" role="status"></p>
+    </article>
+  </section>
+
+  <section id="tab-plan" class="tab" hidden>
+    <article class="card" id="card-plan">
+      <div class="card-head">
+        <h2><span class="dot" data-dot></span>inReach service plan</h2>
+        <button type="button" class="btn small" id="plan-refresh">Refresh</button>
+      </div>
+      <p class="hint">The plan of the Garmin account set in <em>plan.phone</em> (Config tab), read with its own login. Garmin only shares whether the plan is active here, not how many messages are left.</p>
+      <dl data-body></dl>
+      <div class="table-wrap">
+        <table class="table" id="plan-devices" hidden>
+          <thead><tr><th>Device</th><th>IMEI</th><th>Plan</th><th>Suspended</th><th>SOS only</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </article>
+
+    <article class="card narrow" id="plan-login" hidden>
+      <h2>Log in the plan account</h2>
+      <p class="hint">Garmin sends a 6-digit code by SMS to <span id="plan-login-phone"></span>. This login has its own session: the relay keeps running and its own login is not touched.</p>
+      <form id="plan-otp-request" class="stack" novalidate>
+        <button type="submit" class="btn primary">Send SMS code</button>
+      </form>
+      <form id="plan-otp-confirm" class="stack" hidden novalidate>
+        <label>Code from the SMS
+          <input name="code" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="one-time-code" required>
+        </label>
+        <div class="row">
+          <button type="submit" class="btn primary">Log in</button>
+          <button type="button" class="btn ghost" id="plan-otp-restart">Send a new code</button>
+        </div>
+      </form>
+      <p id="plan-login-msg" role="status"></p>
     </article>
   </section>
 

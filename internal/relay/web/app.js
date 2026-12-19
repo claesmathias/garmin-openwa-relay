@@ -78,6 +78,7 @@ function showTab(name) {
   if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
   if (name === "config" && !configLoaded) loadConfig();
   if (name === "logs") loadLogs();
+  if (name === "plan") loadPlan(false);
 }
 
 document.addEventListener("click", (e) => {
@@ -399,6 +400,10 @@ const SECTIONS = [
     { key: "phone", label: "Phone number", help: "The relay's Garmin Messenger account, E.164 (e.g. +4712345678)." },
     { key: "email", label: "Account email", help: "Optional. The Garmin account's email address, shown on this page only." },
     { key: "session_dir", label: "Session directory", help: "Where the Garmin login is stored." },
+  ] },
+  { title: "Plan", key: "plan", fields: [
+    { key: "phone", label: "Plan account phone", help: "Optional. The Garmin account whose inReach plan the Plan tab shows, usually the inReach that writes to the relay. Logs in separately." },
+    { key: "session_dir", label: "Plan session directory", help: "Where the plan account's login is stored. Must differ from the Garmin session directory." },
   ] },
   { title: "OpenWA", key: "openwa", fields: [
     { key: "url", label: "Gateway URL", help: "e.g. http://openwa:2785" },
@@ -722,10 +727,118 @@ $("#otp-restart").addEventListener("click", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Plan
+// ---------------------------------------------------------------------------
+
+function yesNo(v) { return v ? "yes" : "no"; }
+
+function renderPlan(st) {
+  const card = "card-plan";
+  const table = $("#plan-devices");
+  const login = $("#plan-login");
+  login.hidden = true;
+  table.hidden = true;
+  if (!st.configured) {
+    setCard(card, "", [["Plan account", "not set: enter plan.phone on the Config tab"]]);
+    return;
+  }
+  const rows = [["Plan account", st.phone]];
+  if (st.error) {
+    rows.push(["Problem", st.error]);
+    if (!st.logged_in) {
+      $("#plan-login-phone").textContent = st.phone;
+      login.hidden = false;
+    }
+    setCard(card, st.logged_in ? "warn" : "bad", rows);
+    return;
+  }
+  const devices = st.devices || [];
+  const active = devices.some((d) => d.status === "ACTIVE" && !d.suspended);
+  if (st.capabilities && "PREMIUM_MESSAGING" in st.capabilities) {
+    rows.push(["Premium messaging", yesNo(st.capabilities.PREMIUM_MESSAGING)]);
+  }
+  if (st.checked_at) rows.push(["Checked", ago(st.checked_at)]);
+  if (!devices.length) rows.push(["Devices", "no inReach on this account"]);
+  setCard(card, devices.length ? (active ? "ok" : "bad") : "warn", rows);
+  if (devices.length) {
+    table.querySelector("tbody").replaceChildren(...devices.map((d) => h("tr", {},
+      h("td", {}, d.type || "inReach"),
+      h("td", {}, d.imei || "—"),
+      h("td", {}, d.status || "unknown"),
+      h("td", {}, yesNo(d.suspended)),
+      h("td", {}, yesNo(d.sos_only)))));
+    table.hidden = false;
+  }
+}
+
+async function loadPlan(force) {
+  const btn = $("#plan-refresh");
+  btn.disabled = true;
+  try {
+    renderPlan(await api("GET", "/api/plan" + (force ? "?refresh=1" : "")));
+  } catch (err) {
+    setCard("card-plan", "bad", [["Problem", err.message]]);
+  } finally {
+    btn.disabled = false;
+  }
+}
+$("#plan-refresh").addEventListener("click", () => loadPlan(true));
+
+function planLoginMsg(text, cls) {
+  const m = $("#plan-login-msg");
+  m.className = cls || "";
+  m.textContent = text;
+}
+
+$("#plan-otp-request").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = e.submitter;
+  btn.disabled = true;
+  planLoginMsg("Requesting a code…");
+  try {
+    const res = await api("POST", "/api/plan/login/request", {});
+    $("#plan-otp-request").hidden = true;
+    $("#plan-otp-confirm").hidden = false;
+    $("#plan-otp-confirm [name=code]").focus();
+    planLoginMsg(`Code sent to ${res.phone}. It is valid for a few minutes.`, "ok");
+  } catch (err) {
+    planLoginMsg(err.message, "bad");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("#plan-otp-confirm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = e.submitter;
+  btn.disabled = true;
+  planLoginMsg("Logging in…");
+  try {
+    await api("POST", "/api/plan/login/confirm", { code: e.target.code.value.trim() });
+    e.target.code.value = "";
+    $("#plan-otp-confirm").hidden = true;
+    $("#plan-otp-request").hidden = false;
+    planLoginMsg("");
+    toast("Plan account logged in.");
+    loadPlan(true);
+  } catch (err) {
+    planLoginMsg(err.message, "bad");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("#plan-otp-restart").addEventListener("click", () => {
+  $("#plan-otp-confirm").hidden = true;
+  $("#plan-otp-request").hidden = false;
+  planLoginMsg("");
+});
+
+// ---------------------------------------------------------------------------
 // Start
 // ---------------------------------------------------------------------------
 
 const initial = location.hash.slice(1);
-showTab(["status", "config", "login", "logs"].includes(initial) ? initial : "status");
+showTab(["status", "config", "login", "plan", "logs"].includes(initial) ? initial : "status");
 refreshStatus(true);
 setInterval(() => { if (!document.hidden) refreshStatus(false); }, 5000);

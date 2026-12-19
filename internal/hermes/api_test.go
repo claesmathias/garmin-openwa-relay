@@ -491,3 +491,52 @@ func TestAPIError_OnFailedRequest(t *testing.T) {
 	assert.Equal(t, 404, apiErr.StatusCode)
 	assert.Contains(t, apiErr.Body, "not found")
 }
+
+// ---------------------------------------------------------------------------
+// FindMyDevices and GetUserCapabilities
+// ---------------------------------------------------------------------------
+
+func TestFindMyDevices(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "GET", r.Method)
+		assert.Equal(t, "/Device/FindMyDevices", r.URL.Path)
+		assert.Equal(t, "1.0", r.Header.Get("Api-Version"))
+		assert.Equal(t, "Bearer test-token", r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"imei":"300000000000001","unitId":"1234567890","instanceId":"e514c9d4-ba03-5742-8047-c750e07bd685",
+			"deviceType":"inReach","latitudeDegrees":null,"longitudeDegrees":null,"lastUpdatedTime":null,
+			"isSosOnly":false,"isSuspended":false,"satelliteSubscriptionStatus":"ACTIVE"}]`))
+	}))
+	defer server.Close()
+
+	devices, err := NewHermesAPI(newTestAuth(server.URL)).FindMyDevices(context.Background())
+	require.NoError(t, err)
+	require.Len(t, devices, 1)
+	d := devices[0]
+	assert.Equal(t, "300000000000001", d.IMEI)
+	assert.Equal(t, "1234567890", d.UnitID)
+	assert.Equal(t, "inReach", d.DeviceType)
+	assert.Equal(t, "ACTIVE", d.SatelliteSubscriptionStatus)
+	assert.False(t, d.IsSuspended)
+	assert.False(t, d.IsSosOnly)
+	assert.Nil(t, d.LatitudeDegrees)
+}
+
+func TestGetUserCapabilities(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "GET", r.Method)
+		assert.Equal(t, "/UserInfo/Capabilities", r.URL.Path)
+		assert.Equal(t, "2.0", r.Header.Get("Api-Version"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"capability":"BACKGROUND_LOCATION_UPDATES","userHasCapability":true,"lastUpdatedDate":"2026-12-19T10:22:23.331Z"},
+			{"capability":"PREMIUM_MESSAGING","userHasCapability":true,"lastUpdatedDate":null}]`))
+	}))
+	defer server.Close()
+
+	caps, err := NewHermesAPI(newTestAuth(server.URL)).GetUserCapabilities(context.Background())
+	require.NoError(t, err)
+	require.Len(t, caps, 2)
+	assert.Equal(t, "PREMIUM_MESSAGING", caps[1].Capability)
+	assert.True(t, caps[1].UserHasCapability)
+	require.NotNil(t, caps[0].LastUpdatedDate)
+}

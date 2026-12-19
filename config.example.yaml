@@ -9,6 +9,14 @@ garmin:
   # Directory where the Garmin session token is stored.
   session_dir: "./sessions"
 
+# Optional: show the inReach service plan of a Garmin account on the admin page's
+# Plan tab (active or suspended, SOS only, premium messaging). Usually the account
+# of the inReach that writes to the relay, not the relay's own. It has its own
+# login ("garmin-openwa-relay plan-login" or the Plan tab) and session directory.
+# plan:
+#   phone: "+4798765432"
+#   session_dir: "./plan-session"
+
 openwa:
   # OpenWA gateway (github.com/rmyndharis/OpenWA).
   url: "http://openwa:2785"

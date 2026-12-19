@@ -490,6 +490,30 @@ type NetworkPropertiesResponse struct {
 	EnablesPremiumMessaging bool `json:"enablesPremiumMessaging"`
 }
 
+// InReachDevice is one entry of GET Device/FindMyDevices: a satellite device
+// on the account and the state of its service plan.
+type InReachDevice struct {
+	IMEI             string   `json:"imei"`
+	UnitID           string   `json:"unitId"`
+	InstanceID       string   `json:"instanceId"`
+	DeviceType       string   `json:"deviceType"`
+	LatitudeDegrees  *float64 `json:"latitudeDegrees"`
+	LongitudeDegrees *float64 `json:"longitudeDegrees"`
+	LastUpdatedTime  *string  `json:"lastUpdatedTime"`
+	IsSosOnly        bool     `json:"isSosOnly"`
+	IsSuspended      bool     `json:"isSuspended"`
+	// SatelliteSubscriptionStatus is e.g. "ACTIVE".
+	SatelliteSubscriptionStatus string `json:"satelliteSubscriptionStatus"`
+}
+
+// UserCapability is one entry of GET UserInfo/Capabilities (API version 2.0),
+// e.g. PREMIUM_MESSAGING.
+type UserCapability struct {
+	Capability        string  `json:"capability"`
+	UserHasCapability bool    `json:"userHasCapability"`
+	LastUpdatedDate   *string `json:"lastUpdatedDate"`
+}
+
 // UpdateAppPnsHandleBody is the request body for PATCH Registration/App.
 type UpdateAppPnsHandleBody struct {
 	PnsHandle      string `json:"pnsHandle"`

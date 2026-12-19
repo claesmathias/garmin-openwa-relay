@@ -524,6 +524,28 @@ func (api *HermesAPI) UnblockUser(ctx context.Context, userID string) error {
 	return api.doPostNoResult(ctx, "UserInfo/Unblock", map[string]string{"userId": userID}, "1.0")
 }
 
+// ----- devices and plan ------------------------------------------------------
+
+// FindMyDevices lists the account's inReach devices and the state of their
+// service plan (active, suspended, SOS only).
+func (api *HermesAPI) FindMyDevices(ctx context.Context) ([]InReachDevice, error) {
+	var result []InReachDevice
+	if err := api.doGet(ctx, "Device/FindMyDevices", nil, "1.0", &result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// GetUserCapabilities lists what the account may do, e.g. PREMIUM_MESSAGING,
+// with when each last changed (API version 2.0 of UserInfo/Capabilities).
+func (api *HermesAPI) GetUserCapabilities(ctx context.Context) ([]UserCapability, error) {
+	var result []UserCapability
+	if err := api.doGet(ctx, "UserInfo/Capabilities", nil, "2.0", &result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 // ----- network info ----------------------------------------------------------
 
 // GetNetworkProperties returns network status flags.
