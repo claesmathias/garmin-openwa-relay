@@ -359,45 +359,32 @@ func (r *Relay) Run(ctx context.Context) error {
 		}
 	})
 
-	var disconnectMu sync.Mutex
-	var disconnectTimer *time.Timer
-	var connects int
-	var openedAt, closedAt time.Time
+	watch := newDisconnectWatch(disconnectAlertAfter, func() {
+		r.alerter.Send(AlertSignalRDisconnect, "Garmin SignalR has been disconnected for 5+ minutes.")
+	})
+	// When Run returns this relay is gone: a pending alert would report a
+	// connection that is never coming back, while the next relay (after a
+	// restart or config reload) has its own watch.
+	defer watch.stop()
 	r.sr.OnOpen(func() {
-		disconnectMu.Lock()
-		connects++
-		attrs := append([]any{"connection", connects}, r.garminSessionAttrs()...)
-		if !closedAt.IsZero() {
-			attrs = append(attrs, "down_for", time.Since(closedAt).Round(time.Second).String())
+		n, downFor := watch.opened()
+		attrs := append([]any{"connection", n}, r.garminSessionAttrs()...)
+		if downFor > 0 {
+			attrs = append(attrs, "down_for", downFor.Round(time.Second).String())
 		}
-		openedAt = time.Now()
-		disconnectMu.Unlock()
 		r.log.Info("SignalR connected", attrs...)
 		r.health.setConnected(true)
-		disconnectMu.Lock()
-		if disconnectTimer != nil {
-			disconnectTimer.Stop()
-			disconnectTimer = nil
-		}
-		disconnectMu.Unlock()
 	})
 	r.sr.OnClose(func() {
-		disconnectMu.Lock()
-		closedAt = time.Now()
-		var upFor string
-		if !openedAt.IsZero() {
-			upFor = closedAt.Sub(openedAt).Round(time.Second).String()
-		}
-		disconnectMu.Unlock()
-		r.log.Warn("SignalR disconnected — will reconnect automatically", "connection", connects, "connected_for", upFor)
 		r.health.setConnected(false)
-		disconnectMu.Lock()
-		if disconnectTimer == nil {
-			disconnectTimer = time.AfterFunc(5*time.Minute, func() {
-				r.alerter.Send(AlertSignalRDisconnect, "Garmin SignalR has been disconnected for 5+ minutes.")
-			})
+		// Restart, config reload and stop cancel ctx before the close.
+		planned := ctx.Err() != nil
+		n, upFor := watch.closed(planned)
+		if planned {
+			r.log.Info("SignalR closed: the relay is stopping", "connection", n, "connected_for", upFor.Round(time.Second).String())
+			return
 		}
-		disconnectMu.Unlock()
+		r.log.Warn("SignalR disconnected — will reconnect automatically", "connection", n, "connected_for", upFor.Round(time.Second).String())
 	})
 	r.sr.OnError(func(err error) { r.log.Error("SignalR error", "error", err) })
 
