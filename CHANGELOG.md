@@ -2,6 +2,22 @@
 
 All notable changes to this project. Versions follow [semantic versioning](https://semver.org/).
 
+## [0.6.1] - 2026-12-19
+
+### Fixed
+
+- No more false "Garmin SignalR has been disconnected for 5+ minutes" alerts after a
+  restart or config save from the admin page. The stopped relay's alert timer kept
+  running although the new relay was connected within a second. A planned shutdown no
+  longer counts as a disconnect.
+
+### Changed
+
+- `garmin.phone` and `plan.phone` must be international numbers: `+`, the country code
+  and the number, 7 to 15 digits (e.g. `+32470123456`). Spaces, dashes, dots and
+  parentheses are removed. The config check, the admin page and both SMS logins reject a
+  number without `+` or with `00` before an SMS code is requested.
+
 ## [0.6.0] - 2026-12-19
 
 ### Added
@@ -167,6 +183,7 @@ First release of the WhatsApp relay, forked from
 `v0.1.x` are releases of the upstream e-mail relay; see
 [palchrb/garmin-messenger-relay](https://github.com/palchrb/garmin-messenger-relay).
 
+[0.6.1]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.5.4...v0.6.0
 [0.5.4]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.5.2...v0.5.3
