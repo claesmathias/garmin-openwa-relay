@@ -2,6 +2,21 @@
 
 All notable changes to this project. Versions follow [semantic versioning](https://semver.org/).
 
+## [0.6.0] - 2026-12-19
+
+### Added
+
+- Service plan check: a new *Plan* tab on the admin page, and the `plan` command, show for
+  one Garmin account (`plan.phone`, usually the inReach owner's) each inReach, whether its
+  plan is active, suspended or SOS only, and whether premium messaging is on.
+- The plan account has its own SMS login (*Plan* tab or `plan-login`) and its own session
+  directory (`plan.session_dir`, default `./plan-session`). It must differ from
+  `garmin.session_dir`. Logging it in does not restart the relay or touch its session.
+
+### Changed
+
+- README: shorter, and it now says up front which accounts the relay needs.
+
 ## [0.5.4] - 2026-12-19
 
 ### Fixed
@@ -152,6 +167,7 @@ First release of the WhatsApp relay, forked from
 `v0.1.x` are releases of the upstream e-mail relay; see
 [palchrb/garmin-messenger-relay](https://github.com/palchrb/garmin-messenger-relay).
 
+[0.6.0]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.5.4...v0.6.0
 [0.5.4]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.5.1...v0.5.2
