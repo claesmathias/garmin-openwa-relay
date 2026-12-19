@@ -721,7 +721,9 @@ func (r *Relay) forwardGarminMedia(ctx context.Context, chat string, msg gm.Mess
 		return []string{id}, caption != "", nil
 
 	case gm.MediaTypeAudioOgg:
-		id, err := r.wa.SendVoiceNote(ctx, chat, data, "audio/ogg")
+		// WhatsApp on iPhone drops a voice note labelled plain audio/ogg; the
+		// codec parameter makes it arrive.
+		id, err := r.wa.SendVoiceNote(ctx, chat, data, "audio/ogg; codecs=opus")
 		if err != nil {
 			return nil, false, err
 		}

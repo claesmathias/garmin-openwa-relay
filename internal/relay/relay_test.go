@@ -100,6 +100,7 @@ type fakeWA struct {
 	sent      []sentWA
 	images    []sentImage
 	voices    [][]byte
+	voiceMime []string
 	media     []byte // returned by DownloadMedia
 	downloads int
 	// noCaption makes SendImage fail when a caption is given, like a
@@ -126,9 +127,10 @@ func (f *fakeWA) SendImage(ctx context.Context, to string, data []byte, mime, fi
 	return f.SendText(ctx, to, "[image] "+caption)
 }
 
-func (f *fakeWA) SendVoiceNote(ctx context.Context, to string, data []byte, _ string) (string, error) {
+func (f *fakeWA) SendVoiceNote(ctx context.Context, to string, data []byte, mime string) (string, error) {
 	f.mu.Lock()
 	f.voices = append(f.voices, data)
+	f.voiceMime = append(f.voiceMime, mime)
 	f.mu.Unlock()
 	return f.SendText(ctx, to, "[voice]")
 }

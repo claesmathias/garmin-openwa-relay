@@ -127,6 +127,7 @@ func TestGarminVoiceNotePostedAsIs(t *testing.T) {
 
 	require.Len(t, w.voices, 1)
 	assert.Equal(t, []byte("OggS fake opus"), w.voices[0], "Garmin's Ogg Opus needs no conversion")
+	assert.Equal(t, "audio/ogg; codecs=opus", w.voiceMime[0], "WhatsApp on iPhone drops plain audio/ogg")
 	require.Len(t, w.sent, 2, "a voice note has no caption: the text is a separate message")
 	assert.Equal(t, "[voice]", w.sent[0].Text)
 	assert.Contains(t, w.sent[1].Text, "listen")
