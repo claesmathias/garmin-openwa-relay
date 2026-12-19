@@ -2,6 +2,14 @@
 
 All notable changes to this project. Versions follow [semantic versioning](https://semver.org/).
 
+## [0.5.4] - 2026-12-19
+
+### Fixed
+
+- Voice messages from Garmin reached WhatsApp's servers but never showed up on iPhones: only
+  the transcription text arrived. They are now sent as `audio/ogg; codecs=opus` instead of
+  plain `audio/ogg`, which WhatsApp on iPhone drops.
+
 ## [0.5.3] - 2026-12-19
 
 ### Added
@@ -144,6 +152,7 @@ First release of the WhatsApp relay, forked from
 `v0.1.x` are releases of the upstream e-mail relay; see
 [palchrb/garmin-messenger-relay](https://github.com/palchrb/garmin-messenger-relay).
 
+[0.5.4]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.5.0...v0.5.1
