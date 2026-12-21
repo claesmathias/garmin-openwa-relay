@@ -2,6 +2,17 @@
 
 All notable changes to this project. Versions follow [semantic versioning](https://semver.org/).
 
+## [0.6.4] - 2026-12-21
+
+### Fixed
+
+- Docker image: the relay no longer fails to start with `/data/config.yaml: permission
+  denied` after an upgrade. Images built on the newer Alpine base gave the `relay` user
+  another ID (101 instead of 100), and the config and plan session stayed owned by the
+  old one. The user now has a fixed ID, 10001, and on start the entrypoint (when run as
+  root, the default) hands everything in `/data` to it. If you run the container with
+  `--user` or a Kubernetes `securityContext`, nothing changes for you.
+
 ## [0.6.3] - 2026-12-21
 
 ### Fixed
