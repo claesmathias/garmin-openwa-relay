@@ -93,10 +93,20 @@ func TestAdminStatusLifecycle(t *testing.T) {
 	a.SetStarting()
 	assert.Equal(t, "starting", status().State)
 
-	a.SetStopped(errors.New("boom"))
+	a.SetRetrying(errors.New("openwa unreachable"), time.Now().Add(30*time.Second))
 	st := status()
+	assert.Equal(t, "retrying", st.State)
+	assert.Equal(t, "openwa unreachable", st.Error)
+	require.NotNil(t, st.RetryInSeconds)
+	assert.InDelta(t, 30, *st.RetryInSeconds, 2)
+	// A retrying relay can be stopped from the page.
+	assert.Equal(t, http.StatusAccepted, c.do(http.MethodPost, "/api/stop", nil).Code)
+
+	a.SetStopped(errors.New("boom"))
+	st = status()
 	assert.Equal(t, "stopped", st.State)
 	assert.Equal(t, "boom", st.Error)
+	assert.Nil(t, st.RetryInSeconds)
 
 	cfg, err := Load(path)
 	require.NoError(t, err)

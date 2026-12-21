@@ -61,9 +61,14 @@ function duration(s) {
   return `${Math.floor(hh / 24)}d ${hh % 24}h`;
 }
 
+// fmtTime shows a server timestamp in the relay's own time zone (TZ in the
+// container), as the process log does, not in the browser's: the server writes
+// local times with their offset, and that wall-clock time is what is shown.
 function fmtTime(iso) {
-  const d = new Date(iso);
-  return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/.exec(iso || "");
+  if (!m) return new Date(iso).toLocaleString();
+  const wall = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]));
+  return wall.toLocaleString(undefined, { timeZone: "UTC", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
 // ---------------------------------------------------------------------------
@@ -114,6 +119,12 @@ function renderBanners(st) {
       h("p", {}, "The relay is stopped" + (st.error ? ": " + st.error : ".")),
       h("button", { type: "button", class: "btn small", onclick: restart }, "Restart relay")));
   }
+  if (st.state === "retrying") {
+    const when = st.retry_in_seconds > 0 ? `in ${duration(st.retry_in_seconds)}` : "now";
+    items.push(h("div", { class: "banner warn" },
+      h("p", {}, `The relay stopped on an error that may pass on its own, and starts again ${when}` + (st.error ? ": " + st.error : ".")),
+      h("button", { type: "button", class: "btn small", onclick: startRelay }, "Retry now")));
+  }
   if (st.state === "paused") {
     items.push(h("div", { class: "banner warn" },
       h("p", {}, "The relay was stopped from this page. Messages are not relayed until you start it again."),
@@ -152,6 +163,8 @@ function renderStatus(st) {
     label = relay.health === "ok" ? "Relaying" : relay.health === "degraded" ? "Garmin reconnecting" : "Garmin down";
   } else if (st.state === "starting") {
     level = "warn"; label = "Starting…";
+  } else if (st.state === "retrying") {
+    level = "warn"; label = "Retrying…";
   } else if (st.state === "stopped") {
     level = "bad"; label = "Stopped";
   } else if (st.state === "paused") {
@@ -159,7 +172,7 @@ function renderStatus(st) {
   }
   pill.className = "pill " + level;
   pill.textContent = label;
-  const live = st.state === "running" || st.state === "starting";
+  const live = st.state === "running" || st.state === "starting" || st.state === "retrying";
   const power = $("#power-btn");
   power.textContent = live ? "Stop relay" : "Start relay";
   power.onclick = live ? stopRelay : startRelay;

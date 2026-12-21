@@ -46,8 +46,9 @@ type Admin struct {
 
 	mu      sync.Mutex
 	relay   *Relay
-	state   string // starting, running, stopped, paused (stopped from the page)
+	state   string // starting, running, retrying, stopped, paused (stopped from the page)
 	lastErr string
+	retryAt time.Time // when a retrying relay is started again
 	savedAt time.Time // last config save from the page
 	probe   *openWAProbe
 	// oldHook is the webhook registration a saved config left behind (another
@@ -146,7 +147,7 @@ func (a *Admin) StopRequested() <-chan struct{} { return a.stop }
 func (a *Admin) SetStarting() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.relay, a.state, a.lastErr = nil, "starting", ""
+	a.relay, a.state, a.lastErr, a.retryAt = nil, "starting", "", time.Time{}
 	// A stop asked for while no relay ran must not stop the new one.
 	select {
 	case <-a.stop:
@@ -159,7 +160,7 @@ func (a *Admin) SetStarting() {
 func (a *Admin) SetPaused() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.relay, a.state, a.lastErr = nil, "paused", ""
+	a.relay, a.state, a.lastErr, a.retryAt = nil, "paused", "", time.Time{}
 	a.probeAt = time.Time{}
 }
 
@@ -207,7 +208,19 @@ func (a *Admin) removeOldWebhook(old OpenWAConfig) {
 func (a *Admin) SetStopped(err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.relay, a.state, a.lastErr = nil, "stopped", ""
+	a.relay, a.state, a.lastErr, a.retryAt = nil, "stopped", "", time.Time{}
+	if err != nil {
+		a.lastErr = err.Error()
+	}
+	a.probeAt = time.Time{}
+}
+
+// SetRetrying reports that the relay stopped with err, a failure that may
+// pass on its own, and is started again at at unless the page stops it.
+func (a *Admin) SetRetrying(err error, at time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.relay, a.state, a.lastErr, a.retryAt = nil, "retrying", "", at
 	if err != nil {
 		a.lastErr = err.Error()
 	}
@@ -378,6 +391,8 @@ type adminStatus struct {
 	UptimeSeconds int            `json:"uptime_seconds"`
 	State         string         `json:"state"`
 	Error         string         `json:"error,omitempty"`
+	// RetryInSeconds is when a retrying relay is started again.
+	RetryInSeconds *int `json:"retry_in_seconds,omitempty"`
 	ConfigError   string         `json:"config_error,omitempty"`
 	RestartNeeded bool           `json:"restart_needed"`
 	Relay         *RuntimeStatus `json:"relay,omitempty"`
@@ -428,6 +443,10 @@ func (a *Admin) handleStatus(w http.ResponseWriter, r *http.Request) {
 		UptimeSeconds: int(time.Since(a.started).Seconds()),
 		State:         a.state,
 		Error:         a.lastErr,
+	}
+	if a.state == "retrying" {
+		in := max(0, int(time.Until(a.retryAt).Round(time.Second).Seconds()))
+		st.RetryInSeconds = &in
 	}
 	if rl != nil && !a.savedAt.IsZero() && a.savedAt.After(rl.started) {
 		st.RestartNeeded = true
@@ -542,7 +561,7 @@ func (a *Admin) handleStop(w http.ResponseWriter, _ *http.Request) {
 	a.mu.Lock()
 	state := a.state
 	a.mu.Unlock()
-	if state != "running" && state != "starting" {
+	if state != "running" && state != "starting" && state != "retrying" {
 		writeErr(w, http.StatusConflict, "the relay is not running")
 		return
 	}

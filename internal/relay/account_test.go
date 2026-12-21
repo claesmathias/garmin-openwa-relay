@@ -177,6 +177,6 @@ func TestGarminSessionAttrs(t *testing.T) {
 	rl.auth.AccessToken = "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".sig"
 	rl.auth.InstanceID = "0123456789abcdef"
 	rl.auth.ExpiresAt = 1800000000
-	assert.Equal(t, []any{"account", "+4799999999", "device", "01234567…", "token_expires", "2027-01-15T08:00:00Z"}, rl.garminSessionAttrs())
+	assert.Equal(t, []any{"account", "+4799999999", "device", "01234567…", "token_expires", time.Unix(1800000000, 0).Format(time.RFC3339)}, rl.garminSessionAttrs())
 	assert.Equal(t, "short", shortID("short"))
 }

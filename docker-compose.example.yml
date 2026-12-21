@@ -33,6 +33,9 @@ services:
     # Or build from this checkout instead:
     # build: .
     restart: unless-stopped
+    # Time zone of the log times, here and on the admin page (UTC when unset).
+    # environment:
+    #   TZ: Europe/Brussels
     depends_on:
       openwa:
         condition: service_healthy

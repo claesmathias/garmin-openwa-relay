@@ -311,6 +311,9 @@ func shortID(id string) string {
 // Run connects both sides and blocks until ctx is cancelled.
 func (r *Relay) Run(ctx context.Context) error {
 	if _, err := r.hermes.GetConversations(ctx, gm.WithLimit(1)); err != nil {
+		if Transient(err) {
+			return fmt.Errorf("connecting to Garmin Messenger: %w", err)
+		}
 		r.alerter.Send(AlertSessionExpired, fmt.Sprintf("Garmin session invalid (%v). Run 'garmin-openwa-relay login'.", err))
 		return fmt.Errorf("connecting to Garmin Messenger: %w\n\nRun 'garmin-openwa-relay login' to authenticate", err)
 	}

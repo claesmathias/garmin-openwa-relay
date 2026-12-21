@@ -465,8 +465,12 @@ func cmdRun() {
 		os.Exit(1)
 	}
 
+	// failures counts the starts in a row that ended in a passing error
+	// (OpenWA or Garmin unreachable), to space out the retries.
+	failures := 0
 	for ctx.Err() == nil {
 		admin.SetStarting()
+		startedAt := time.Now()
 		runCtx, stopRun := context.WithCancel(ctx)
 		done := make(chan error, 1)
 		go func() {
@@ -499,9 +503,29 @@ func cmdRun() {
 			break
 		}
 		if restart {
+			failures = 0
 			slog.Info("Restarting the relay")
 			continue
 		}
+		if !paused && relay.Transient(err) {
+			// A relay that ran a while before failing starts the count over.
+			if time.Since(startedAt) > retryResetAfter {
+				failures = 0
+			}
+			wait := relay.RetryDelay(failures)
+			failures++
+			slog.Warn("Relay stopped on an error that may pass; retrying", "in", wait.String(), "attempt", failures, "error", err)
+			admin.SetRetrying(err, time.Now().Add(wait))
+			switch waitRetry(ctx, admin, wait) {
+			case retryNow:
+				slog.Info("Retrying the relay")
+				continue
+			case retryCancelled:
+				continue // the loop condition sees ctx
+			}
+			paused = true // stopped from the page while waiting
+		}
+		failures = 0
 		switch {
 		case paused:
 			slog.Info("Relay stopped from the admin page; start it again there")
@@ -522,6 +546,34 @@ func cmdRun() {
 	log.Info().Msg("Shutdown complete")
 }
 
+// retryResetAfter is how long a relay must run for its failure to count as
+// the first in a row again.
+const retryResetAfter = 5 * time.Minute
+
+type retryOutcome int
+
+const (
+	retryNow       retryOutcome = iota // the wait is over, or the page asked to start
+	retryStopped                       // the page asked to stop
+	retryCancelled                     // shutting down
+)
+
+// waitRetry waits d before the relay is started again.
+func waitRetry(ctx context.Context, admin *relay.Admin, d time.Duration) retryOutcome {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return retryCancelled
+	case <-t.C:
+		return retryNow
+	case <-admin.RestartRequested():
+		return retryNow
+	case <-admin.StopRequested():
+		return retryStopped
+	}
+}
+
 // runRelay starts one relay with cfg and blocks until ctx is cancelled or the
 // relay fails. admin, if not nil, is told when the relay is running.
 func runRelay(ctx context.Context, cfg *relay.Config, admin *relay.Admin) error {
@@ -530,6 +582,9 @@ func runRelay(ctx context.Context, cfg *relay.Config, admin *relay.Admin) error 
 		return fmt.Errorf("creating relay: %w", err)
 	}
 	if err := r.Resume(ctx); err != nil {
+		if relay.Transient(err) {
+			return fmt.Errorf("refreshing the Garmin session: %w", err)
+		}
 		return fmt.Errorf("loading Garmin session: %w\n\nRun 'garmin-openwa-relay login' (or log in on the admin page) to authenticate", err)
 	}
 
@@ -541,7 +596,10 @@ func runRelay(ctx context.Context, cfg *relay.Config, admin *relay.Admin) error 
 	err = r.Run(ctx)
 	r.Stop()
 	if err != nil {
-		slog.Error("Relay exited with error", "error", err)
+		// A passing failure is logged where the retry is decided.
+		if !relay.Transient(err) {
+			slog.Error("Relay exited with error", "error", err)
+		}
 		return err
 	}
 	return nil

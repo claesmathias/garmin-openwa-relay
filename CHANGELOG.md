@@ -2,6 +2,20 @@
 
 All notable changes to this project. Versions follow [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- The relay starts again on its own when it stopped because OpenWA or Garmin could not be
+  reached (DNS, refused or reset connections, timeouts, HTTP 5xx or 429). It retries after
+  5 s, doubling up to every 5 minutes; the admin page shows *Retrying…* with the error, when
+  the next attempt is, and *Retry now*. Errors that need someone (config, a rejected API key,
+  an expired Garmin login, an untrusted certificate) still stop the relay until restarted.
+  An unreachable Garmin no longer sends a "Garmin session invalid" WhatsApp alert.
+- Admin page, *Logs*: times are shown in the relay's time zone (`TZ` in the container), as in
+  the process log, instead of the browser's. Garmin token expiry times in the logs
+  (`token_expires`) are in that zone too instead of always UTC.
+
 ## [0.6.2] - 2026-12-19
 
 ### Fixed

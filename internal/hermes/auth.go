@@ -366,7 +366,7 @@ func (a *HermesAuth) Resume(ctx context.Context) error {
 
 	a.logger.Debug("Resumed credentials",
 		"instanceId", a.InstanceID,
-		"expiresAt", time.Unix(int64(a.ExpiresAt), 0).UTC().Format(time.RFC3339),
+		"expiresAt", time.Unix(int64(a.ExpiresAt), 0).Format(time.RFC3339),
 		"expiresIn", fmt.Sprintf("%.0fs", a.ExpiresAt-float64(time.Now().Unix())),
 	)
 
@@ -455,7 +455,7 @@ func (a *HermesAuth) refreshHermesTokenLocked(ctx context.Context) error {
 	}
 	a.storeCredentials(reg.InstanceID, &reg.AccessAndRefreshToken)
 	a.logger.Info("Garmin token refreshed", "account", TokenPhone(a.AccessToken),
-		"token_expires", time.Unix(int64(a.ExpiresAt), 0).UTC().Format(time.RFC3339))
+		"token_expires", time.Unix(int64(a.ExpiresAt), 0).Format(time.RFC3339))
 	return nil
 }
 

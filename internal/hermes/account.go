@@ -53,7 +53,7 @@ func (a *HermesAuth) SessionInfo() (phone, instanceID string, expires time.Time)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.ExpiresAt > 0 {
-		expires = time.Unix(int64(a.ExpiresAt), 0).UTC()
+		expires = time.Unix(int64(a.ExpiresAt), 0)
 	}
 	return TokenPhone(a.AccessToken), a.InstanceID, expires
 }
