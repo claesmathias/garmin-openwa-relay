@@ -26,7 +26,10 @@ COPY --from=builder /garmin-openwa-relay /usr/local/bin/garmin-openwa-relay
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
-RUN addgroup -S relay && adduser -S relay -G relay
+# A fixed ID: one picked by adduser -S moves when the base image adds system
+# users (100:101 became 101:102 with Alpine 3.25), and /data then stays owned
+# by the old one. The entrypoint moves files over to this ID.
+RUN addgroup -S -g 10001 relay && adduser -S -u 10001 -G relay relay
 
 WORKDIR /data
 VOLUME ["/data"]

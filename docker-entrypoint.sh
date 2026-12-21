@@ -14,10 +14,9 @@ esac
 # the unprivileged relay user. This is needed because bind-mounted volumes
 # inherit host ownership, which typically doesn't match the relay UID.
 if [ "$(id -u)" = "0" ]; then
-    chown relay:relay /data
-    if [ -d /data/sessions ]; then
-        chown -R relay:relay /data/sessions
-    fi
+    # Everything under /data, not only sessions: the config and the plan
+    # session too, which an older image's relay user (another ID) may own.
+    find /data \( ! -user relay -o ! -group relay \) -exec chown relay:relay {} +
     exec su-exec relay "$@"
 fi
 
