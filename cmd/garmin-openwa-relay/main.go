@@ -50,6 +50,10 @@ func main() {
 		cmdPlanLogin()
 	case "plan":
 		cmdPlan()
+	case "backup":
+		cmdBackup()
+	case "restore":
+		cmdRestore()
 	case "run":
 		cmdRun()
 	case "status":
@@ -81,6 +85,8 @@ Commands:
   logout         Remove the saved Garmin session
   plan-login     Log in the plan account (plan.phone) via SMS code, in its own session
   plan           Show the inReach service plan of the plan account
+  backup         Write a backup of the config, with its secrets if you set a passphrase
+  restore        Restore the config from a backup file (-in)
   run            Start the relay (default command)
   status         Check the Garmin session and the OpenWA session/webhook
   test-whatsapp  Send a test message to every mapped WhatsApp chat
@@ -90,6 +96,8 @@ Commands:
 Flags:
   -config <path>   Path to config file (default: config.yaml)
   -to <chatId>     (test-whatsapp) send only to this chat
+  -out <path>      (backup) file to write (default: a dated file next to the config)
+  -in <path>       (restore) backup file to read
   -url <url>       (healthcheck) health URL (default: from openwa.webhook.listen)
 `)
 }
@@ -175,6 +183,72 @@ func cmdInit() {
 	fmt.Printf("Example config written to %s\n", path)
 	fmt.Println("Edit the Garmin phone, the OpenWA URL/API key/session/webhook secret and the mappings, then run:")
 	fmt.Println("  garmin-openwa-relay login")
+}
+
+// backupPassphrase returns RELAY_BACKUP_PASSPHRASE, or asks for one.
+func backupPassphrase(prompt string) string {
+	if p, ok := os.LookupEnv("RELAY_BACKUP_PASSPHRASE"); ok {
+		return p
+	}
+	fmt.Print(prompt)
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Scan()
+	return strings.TrimSpace(scanner.Text())
+}
+
+func cmdBackup() {
+	path := flagValue("config", defaultConfig)
+	b, err := relay.BackupConfig(path, backupPassphrase("Passphrase (shown as you type; empty = readable backup without secrets): "))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+	out := flagValue("out", filepath.Join(filepath.Dir(path), b.Filename))
+	f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // never overwrites
+	if err == nil {
+		_, err = f.WriteString(b.Content)
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error writing the backup: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("Backup written to", out)
+	if b.Encrypted {
+		fmt.Println("It holds the secrets, encrypted. Without the passphrase it cannot be restored.")
+	} else {
+		fmt.Println("Secrets are left out: restoring it needs a config with the secrets in place.")
+	}
+}
+
+func cmdRestore() {
+	path := flagValue("config", defaultConfig)
+	in := flagValue("in", "")
+	if in == "" {
+		fmt.Fprintln(os.Stderr, "Name the backup file: garmin-openwa-relay restore -in <path>")
+		os.Exit(1)
+	}
+	data, err := os.ReadFile(in)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+	pass := ""
+	if relay.BackupEncrypted(data) {
+		pass = backupPassphrase("Passphrase of the backup (shown as you type): ")
+	}
+	previous, err := relay.RestoreConfig(path, data, pass)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("Config restored to", path)
+	if previous != "" {
+		fmt.Println("The config it replaced is kept as", previous)
+	}
+	fmt.Println("Restart the relay to apply it. On a new machine, run 'garmin-openwa-relay login' first.")
 }
 
 func cmdLogin() {

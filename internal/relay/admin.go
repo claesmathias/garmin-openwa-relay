@@ -243,6 +243,8 @@ func (a *Admin) Handler() http.Handler {
 	mux.HandleFunc("GET /api/logs", a.handleLogs)
 	mux.HandleFunc("GET /api/config", a.handleGetConfig)
 	mux.HandleFunc("PUT /api/config", a.handlePutConfig)
+	mux.HandleFunc("POST /api/config/backup", a.handleBackup)
+	mux.HandleFunc("POST /api/config/restore", a.handleRestore)
 	mux.HandleFunc("POST /api/restart", a.handleRestart)
 	mux.HandleFunc("POST /api/stop", a.handleStop)
 	mux.HandleFunc("POST /api/start", a.handleStart)
@@ -651,20 +653,6 @@ var secretFields = []struct {
 	{"admin.password", func(c *Config) *string { return &c.Admin.Password }},
 }
 
-// keepHeaderValues fills header values left blank with the stored value of
-// the header of the same name, the way blank secrets keep theirs.
-func keepHeaderValues(next, current []Header) {
-	stored := map[string]string{}
-	for _, h := range current {
-		stored[http.CanonicalHeaderKey(strings.TrimSpace(h.Name))] = h.Value
-	}
-	for i, h := range next {
-		if strings.TrimSpace(h.Value) == "" {
-			next[i].Value = stored[http.CanonicalHeaderKey(strings.TrimSpace(h.Name))]
-		}
-	}
-}
-
 // loadRawConfig reads the config file as written, merged on the defaults but
 // without resolving or normalizing anything, so it can be written back.
 func loadRawConfig(path string) (Config, error) {
@@ -696,18 +684,7 @@ func (a *Admin) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
-	set := map[string]bool{}
-	for _, f := range secretFields {
-		p := f.ptr(&cfg)
-		set[f.name] = *p != ""
-		*p = ""
-	}
-	// Header values often carry tokens: send the names only.
-	for _, hs := range [][]Header{cfg.OpenWA.Headers, cfg.OpenWA.Webhook.Headers} {
-		for i := range hs {
-			hs[i].Value = ""
-		}
-	}
+	set := blankSecrets(&cfg)
 	m, err := configToMap(cfg)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "%v", err)
@@ -740,13 +717,7 @@ func (a *Admin) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "%v", err)
 		return
 	}
-	for _, f := range secretFields {
-		if p := f.ptr(&next); *p == "" {
-			*p = *f.ptr(&current)
-		}
-	}
-	keepHeaderValues(next.OpenWA.Headers, current.OpenWA.Headers)
-	keepHeaderValues(next.OpenWA.Webhook.Headers, current.OpenWA.Webhook.Headers)
+	fillSecrets(&next, &current)
 
 	// Store phone numbers compact: "+32 474 29 48 11" is written as "+32474294811".
 	next.Garmin.Phone = NormalizePhone(next.Garmin.Phone)
@@ -768,6 +739,13 @@ func (a *Admin) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "writing config: %v", err)
 		return
 	}
+	a.log.Info("Config saved from the admin page", "path", a.path)
+	writeJSON(w, http.StatusOK, a.configSaved(before))
+}
+
+// configSaved notes that the config file was replaced, before being the one it
+// replaced (nil if that could not be read), and returns what to tell the page.
+func (a *Admin) configSaved(before *Config) map[string]any {
 	a.mu.Lock()
 	a.savedAt = time.Now()
 	// Remember the registration that is live now; later saves before a
@@ -780,7 +758,6 @@ func (a *Admin) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		a.oldHook = &live
 	}
 	a.mu.Unlock()
-	a.log.Info("Config saved from the admin page", "path", a.path)
 	resp := map[string]any{"saved": true, "restart_needed": true}
 	// A new garmin.phone needs a Garmin login for that account before the
 	// relay can run with it.
@@ -791,7 +768,7 @@ func (a *Admin) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 			resp["session_phone"] = sp
 		}
 	}
-	writeJSON(w, http.StatusOK, resp)
+	return resp
 }
 
 func roundTrip(cfg Config) (Config, error) {

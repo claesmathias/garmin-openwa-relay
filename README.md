@@ -96,6 +96,7 @@ Optional, off until `admin.listen` is set. Tabs:
   start the OpenWA session (the page never logs it out).
 - **Config:** every setting as a form. Saving validates the config and keeps the file's
   comments. Secrets are never shown; leave them blank to keep them.
+  *Backup and restore* is at the bottom (see [Backup and restore](#backup-and-restore)).
 - **Garmin login:** the relay's SMS login.
 - **Plan:** the inReach service plan of the plan account, with its own SMS login.
 - **Logs:** the latest 300 records.
@@ -113,6 +114,27 @@ admin:
 
 In Docker, publish it on loopback only (`127.0.0.1:8091:8091`). Changes to `admin` and `log`
 apply when the process restarts.
+
+## Backup and restore
+
+On the *Config* tab, or with the `backup` and `restore` commands:
+
+- **With a passphrase** (8+ characters) the backup is the complete `config.yaml`, secrets
+  included, encrypted (AES-256-GCM). Nobody can open it without the passphrase, you included.
+- **Without one** it is a readable YAML file with the secrets left out. Restoring it keeps
+  the secrets that are in place, so it does not set up a new machine on its own.
+
+A plain copy of `config.yaml` can be restored too. A backup is checked before anything is
+replaced, and the config it replaces is kept as `config.yaml.bak`, secrets included. Restart
+the relay to apply it.
+
+```bash
+docker compose run --rm relay backup  -config /data/config.yaml
+docker compose run --rm relay restore -config /data/config.yaml -in /data/<backup file>
+```
+
+Set `RELAY_BACKUP_PASSPHRASE` to run these without a prompt. Garmin logins and OpenWA's
+WhatsApp pairing are not in the backup: log in again on a new machine.
 
 ## Service plan
 
@@ -171,6 +193,8 @@ delivery to the relay.
 | `login` / `logout` | Log the relay in to Garmin by SMS code / remove its session |
 | `plan-login` | Log the plan account (`plan.phone`) in, in its own session |
 | `plan` | Show the plan account's inReach service plan |
+| `backup [-out <path>]` | Write a config backup (see [Backup and restore](#backup-and-restore)) |
+| `restore -in <path>` | Restore the config from a backup |
 | `run` | Start the relay (the default) |
 | `status` | Check the config, the Garmin session and the OpenWA session and webhook |
 | `test-whatsapp [-to <chatId>]` | Send a test message to every mapped chat |

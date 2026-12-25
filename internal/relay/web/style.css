@@ -188,9 +188,14 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid color-mix(i
   padding: 12px 0; background: linear-gradient(to top, var(--bg) 70%, transparent);
 }
 #config-msg { margin-right: auto; color: var(--muted); }
-#config-msg.bad, #login-msg.bad { color: var(--bad); }
-#config-msg.ok, #login-msg.ok { color: var(--ok); }
-#config-msg.warn { color: var(--warn); }
+#config-msg.bad, #backup-msg.bad, #login-msg.bad { color: var(--bad); }
+#config-msg.ok, #backup-msg.ok, #login-msg.ok { color: var(--ok); }
+#config-msg.warn, #backup-msg.warn { color: var(--warn); }
+#backup-msg { margin: 12px 0 0; }
+#backup-msg:empty { display: none; }
+.backup { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 24px; }
+.backup .stack { margin-top: 0; }
+.backup .hint { margin: 0; }
 
 #toast {
   position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); max-width: 90vw;

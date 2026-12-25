@@ -181,3 +181,27 @@ func TestCommands(t *testing.T) {
 	assert.Equal(t, 1, code)
 	assert.Contains(t, out, "admin.allowed_hosts is required")
 }
+
+func TestBackupAndRestoreCommands(t *testing.T) {
+	dir := t.TempDir()
+	path, file := filepath.Join(dir, "config.yaml"), filepath.Join(dir, "backup.json")
+	example := strings.Replace(relay.ExampleConfig, "replace-with-a-long-random-secret", "0123456789abcdef-secret", 1)
+	require.NoError(t, os.WriteFile(path, []byte(example), 0o600))
+	t.Setenv("RELAY_BACKUP_PASSPHRASE", "correct horse")
+
+	out, code := runMain(t, "backup", "-config", path, "-out", file)
+	require.Equal(t, 0, code, out)
+	out, code = runMain(t, "backup", "-config", path, "-out", file)
+	assert.Equal(t, 1, code, "an existing file is not overwritten")
+	assert.Contains(t, out, "exists")
+
+	restored := filepath.Join(dir, "new.yaml")
+	out, code = runMain(t, "restore", "-config", restored, "-in", file)
+	require.Equal(t, 0, code, out)
+	data, err := os.ReadFile(restored)
+	require.NoError(t, err)
+	assert.Equal(t, example, string(data))
+
+	_, code = runMain(t, "restore", "-config", restored)
+	assert.Equal(t, 1, code)
+}

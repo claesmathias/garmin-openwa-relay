@@ -2,6 +2,20 @@
 
 All notable changes to this project. Versions follow [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Backup and restore of the config, on the *Config* tab and with the `backup` and `restore`
+  commands. With a passphrase the backup is encrypted and holds everything, secrets included;
+  without one it is readable and the secrets are left out. A backup is checked before it
+  replaces the config, and the replaced config is kept as `config.yaml.bak`.
+
+### Fixed
+
+- Docker image: `plan` and `plan-login` work as `docker compose run --rm relay plan`, like the
+  other commands.
+
 ## [0.6.4] - 2026-12-21
 
 ### Fixed

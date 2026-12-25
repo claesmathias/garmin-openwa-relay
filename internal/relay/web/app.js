@@ -705,6 +705,12 @@ async function loadConfig() {
 }
 $("#config-reload").addEventListener("click", loadConfig);
 
+function savedMsg(done, res) {
+  return res && res.login_needed
+    ? `${done} The Garmin session is for ${res.session_phone}: log in with the new phone number on the Garmin login tab (the relay restarts by itself).`
+    : `${done} Restart the relay to apply it.`;
+}
+
 $("#config-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const errs = configErrors();
@@ -718,14 +724,78 @@ $("#config-form").addEventListener("submit", async (e) => {
   configMsg("Saving…");
   try {
     const res = await api("PUT", "/api/config", collectConfig());
-    const msg = res && res.login_needed
-      ? `Saved. The Garmin session is for ${res.session_phone}: log in with the new phone number on the Garmin login tab (the relay restarts by itself).`
-      : "Saved. Restart the relay to apply it.";
+    const msg = savedMsg("Saved.", res);
     await loadConfig();
     configMsg(msg, res && res.login_needed ? "warn" : "ok");
     refreshStatus(true);
   } catch (err) {
     configMsg(err.message, "bad");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Backup and restore
+// ---------------------------------------------------------------------------
+
+function backupMsg(text, cls) {
+  const m = $("#backup-msg");
+  m.className = cls || "";
+  m.textContent = text;
+}
+
+$("#backup-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const form = e.target;
+  const passphrase = form.passphrase.value;
+  if (passphrase !== form.repeat.value) {
+    backupMsg("The two passphrases differ.", "bad");
+    form.repeat.focus();
+    return;
+  }
+  const btn = e.submitter;
+  btn.disabled = true;
+  backupMsg("Making the backup…");
+  try {
+    const res = await api("POST", "/api/config/backup", { passphrase });
+    const url = URL.createObjectURL(new Blob([res.content], { type: "application/octet-stream" }));
+    const a = h("a", { href: url, download: res.filename, hidden: true });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    form.reset();
+    backupMsg(res.encrypted
+      ? `${res.filename}: keep the passphrase, the backup cannot be opened without it.`
+      : `${res.filename}: the secrets are left out.`, "ok");
+  } catch (err) {
+    backupMsg(err.message, "bad");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("#restore-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const form = e.target;
+  const file = form.file.files[0];
+  if (!file) {
+    backupMsg("Choose a backup file first.", "bad");
+    return;
+  }
+  if (!confirm(`Replace the whole config with the one in ${file.name}?\n\nUnsaved changes on this tab are lost. The current config is kept as a .bak file.`)) return;
+  const btn = e.submitter;
+  btn.disabled = true;
+  backupMsg("Restoring…");
+  try {
+    const res = await api("POST", "/api/config/restore", { content: await file.text(), passphrase: form.passphrase.value });
+    form.reset();
+    await loadConfig();
+    backupMsg(savedMsg("Restored.", res) + " Admin page and logging settings apply when the process restarts.", res.login_needed ? "warn" : "ok");
+    refreshStatus(true);
+  } catch (err) {
+    backupMsg(err.message, "bad");
   } finally {
     btn.disabled = false;
   }

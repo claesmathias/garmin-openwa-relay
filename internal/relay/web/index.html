@@ -91,6 +91,35 @@
         <button type="submit" class="btn primary">Save config</button>
       </div>
     </form>
+
+    <article class="card" id="card-backup">
+      <h2>Backup and restore</h2>
+      <div class="grid backup">
+        <form id="backup-form" class="stack" novalidate>
+          <h3>Backup</h3>
+          <p class="hint">Downloads the saved config. With a passphrase the file holds everything, secrets included, encrypted. Without one it is readable and the secrets are left out. Garmin logins are never in it.</p>
+          <label>Passphrase (8 or more characters)
+            <input name="passphrase" type="password" autocomplete="new-password" placeholder="empty = without secrets">
+          </label>
+          <label>Repeat the passphrase
+            <input name="repeat" type="password" autocomplete="new-password">
+          </label>
+          <div class="row"><button type="submit" class="btn primary">Download backup</button></div>
+        </form>
+        <form id="restore-form" class="stack" novalidate>
+          <h3>Restore</h3>
+          <p class="hint">Replaces the whole config with the one in a backup. The current one is kept next to it as a .bak file. A backup without secrets keeps the secrets in place now.</p>
+          <label>Backup file
+            <input name="file" type="file" accept=".json,.yaml,.yml">
+          </label>
+          <label>Passphrase
+            <input name="passphrase" type="password" autocomplete="off" placeholder="only for an encrypted backup">
+          </label>
+          <div class="row"><button type="submit" class="btn">Restore…</button></div>
+        </form>
+      </div>
+      <p id="backup-msg" role="status"></p>
+    </article>
   </section>
 
   <section id="tab-login" class="tab" hidden>
