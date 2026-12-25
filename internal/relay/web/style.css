@@ -179,6 +179,7 @@ legend { font-weight: 600; padding: 0 6px; }
 label { display: flex; flex-direction: column; gap: 4px; font-weight: 500; font-size: 13px; }
 label.inline { flex-direction: row; align-items: center; gap: 8px; }
 label.check { flex-direction: row; align-items: center; gap: 8px; font-weight: 400; }
+label.check.small { font-size: 12px; color: var(--muted); }
 label .help { font-weight: 400; color: var(--muted); font-size: 12px; }
 input, select {
   font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border);

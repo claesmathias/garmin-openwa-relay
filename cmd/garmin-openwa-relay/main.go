@@ -193,7 +193,7 @@ func backupPassphrase(prompt string) string {
 	fmt.Print(prompt)
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Scan()
-	return strings.TrimSpace(scanner.Text())
+	return scanner.Text() // as typed: the admin page does not trim it either
 }
 
 func cmdBackup() {
@@ -509,6 +509,12 @@ func cmdTestWhatsApp() {
 func cmdRun() {
 	path := flagValue("config", defaultConfig)
 	cfg := loadConfig(false)
+	if cfg.Admin.Listen != "" {
+		// The Logs tab shows the records from before a restart too.
+		if err := recentLogs.Persist(filepath.Join(sessionDir(cfg), "recent_logs.jsonl")); err != nil {
+			slog.Warn("Could not keep the logs for the admin page on disk", "error", err)
+		}
+	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -522,6 +528,9 @@ func cmdRun() {
 			os.Exit(1)
 		}
 		if err := runRelay(ctx, cfg, nil); err != nil {
+			if ctx.Err() == nil {
+				relay.ReportFailure(cfg, err, slog.Default())
+			}
 			fmt.Fprintf(os.Stderr, "%v\n", err)
 			os.Exit(1)
 		}
@@ -547,6 +556,7 @@ func cmdRun() {
 		startedAt := time.Now()
 		runCtx, stopRun := context.WithCancel(ctx)
 		done := make(chan error, 1)
+		var used *relay.Config // set before done, once the config is valid
 		go func() {
 			cfg, err := relay.Load(path)
 			if err == nil {
@@ -556,6 +566,7 @@ func cmdRun() {
 				done <- fmt.Errorf("config: %w", err)
 				return
 			}
+			used = cfg
 			done <- runRelay(runCtx, cfg, admin)
 		}()
 
@@ -581,6 +592,7 @@ func cmdRun() {
 			slog.Info("Restarting the relay")
 			continue
 		}
+		reported := paused || err == nil || used == nil || relay.ReportFailure(used, err, slog.Default())
 		if !paused && relay.Transient(err) {
 			// A relay that ran a while before failing starts the count over.
 			if time.Since(startedAt) > retryResetAfter {
@@ -611,10 +623,20 @@ func cmdRun() {
 			slog.Warn("Relay stopped; restart it from the admin page")
 			admin.SetStopped(nil)
 		}
-		select {
-		case <-ctx.Done():
-		case <-admin.RestartRequested():
-			slog.Info("Starting the relay")
+		for waiting := true; waiting; {
+			var again <-chan time.Time // tries an alert that did not go out again
+			if !reported {
+				again = time.After(time.Minute)
+			}
+			select {
+			case <-ctx.Done():
+				waiting = false
+			case <-admin.RestartRequested():
+				slog.Info("Starting the relay")
+				waiting = false
+			case <-again:
+				reported = relay.ReportFailure(used, err, slog.Default())
+			}
 		}
 	}
 	log.Info().Msg("Shutdown complete")
@@ -656,12 +678,6 @@ func runRelay(ctx context.Context, cfg *relay.Config, admin *relay.Admin) error 
 		return fmt.Errorf("creating relay: %w", err)
 	}
 	if err := r.Resume(ctx); err != nil {
-		if ctx.Err() == nil {
-			r.Failed(err)
-		}
-		if relay.Transient(err) {
-			return fmt.Errorf("refreshing the Garmin session: %w", err)
-		}
 		return fmt.Errorf("loading Garmin session: %w\n\nRun 'garmin-openwa-relay login' (or log in on the admin page) to authenticate", err)
 	}
 
@@ -673,9 +689,6 @@ func runRelay(ctx context.Context, cfg *relay.Config, admin *relay.Admin) error 
 	err = r.Run(ctx)
 	r.Stop()
 	if err != nil {
-		if ctx.Err() == nil {
-			r.Failed(err)
-		}
 		// A passing failure is logged where the retry is decided.
 		if !relay.Transient(err) {
 			slog.Error("Relay exited with error", "error", err)

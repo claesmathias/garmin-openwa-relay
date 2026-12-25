@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,21 +23,30 @@ import (
 
 var errDown = &OpenWAError{Status: http.StatusServiceUnavailable, Msg: "down"}
 
+// forgetHistory makes the next OpenHistory read the file, as a new process does.
+func forgetHistory(dir string) {
+	histories.Lock()
+	defer histories.Unlock()
+	delete(histories.m, filepath.Join(dir, "history.json"))
+}
+
 // restarted returns a new relay on the same session directory and fakes.
 func restarted(r *Relay, g *fakeGarmin, w *fakeWA) *Relay {
 	store, err := NewMsgStore(filepath.Dir(r.store.path), 7)
 	if err != nil {
 		panic(err)
 	}
+	forgetHistory(filepath.Dir(r.store.path))
 	return newRelay(r.cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), g, w, store)
 }
 
 // runJobs tries every waiting delivery now.
 func runJobs(r *Relay) {
-	r.outbox.Kick(ToWhatsApp)
-	r.outbox.Kick(ToGarmin)
-	for _, j := range r.outbox.Due() {
-		r.runJob(context.Background(), j)
+	for _, to := range []string{ToWhatsApp, ToGarmin} {
+		r.outbox.Kick(to)
+		for _, j := range r.outbox.Due(to) {
+			r.runJob(context.Background(), j)
+		}
 	}
 }
 
@@ -56,7 +68,7 @@ func TestGarminMessageWaitsForWhatsApp(t *testing.T) {
 	r.handleGarminMessage(context.Background(), msg)
 	assert.Zero(t, delivered)
 	assert.Equal(t, 1, r.outbox.Count(dadChat))
-	assert.Empty(t, r.outbox.Due(), "not tried again at once")
+	assert.Empty(t, r.outbox.Due(ToWhatsApp), "not tried again at once")
 	assert.Equal(t, HistoryWaiting, r.history.List()[0].Status)
 
 	runJobs(r)
@@ -133,7 +145,7 @@ func TestOnlyTheFailedChatIsRetried(t *testing.T) {
 	assert.Equal(t, "4790000008@c.us", w.sent[1].To)
 }
 
-func TestAttachmentIsGivenUpButNotTheText(t *testing.T) {
+func TestTextDoesNotWaitForTheAttachment(t *testing.T) {
 	requireFFmpeg(t)
 	r, g, w := testRelay(t, baseConfig())
 	avif, err := transcodeImageToAVIF(context.Background(), testJPEG(t))
@@ -142,14 +154,87 @@ func TestAttachmentIsGivenUpButNotTheText(t *testing.T) {
 	w.imageErr = errDown
 	msg := garminMediaMsg("look", gm.MediaTypeImageAvif)
 	r.handleGarminMessage(context.Background(), msg)
-	assert.Empty(t, w.sent, "the attachment is tried again first")
-	for range mediaTries + 1 {
-		runJobs(r)
-	}
 	require.Len(t, w.sent, 1)
 	assert.Contains(t, w.sent[0].Text, "look")
-	assert.Contains(t, w.sent[0].Text, "could not be forwarded")
+	assert.Contains(t, w.sent[0].Text, "attachment follows")
+	for range maxTimeouts + 1 {
+		runJobs(r)
+	}
+	assert.Equal(t, 1, r.outbox.Count(""), "an outage does not use up the tries")
+	r.handleGarminMessage(context.Background(), garminMsg("+4711111111", "next"))
+	assert.Contains(t, w.sent[1].Text, "next", "nor hold up later messages")
+	w.imageErr = nil
+	runJobs(r)
+	assert.Len(t, w.images, 1)
+	require.Len(t, w.sent, 3)
+	assert.Equal(t, "[image] ", w.sent[2].Text, "the text is not repeated")
 	assert.Zero(t, r.outbox.Count(""))
+	assert.Equal(t, 2, r.stats.snapshot().GarminToWhatsApp)
+
+	// Each time out may have posted it: that is not repeated all day.
+	w.imageErr = context.DeadlineExceeded
+	r.handleGarminMessage(context.Background(), garminMediaMsg("slow", gm.MediaTypeImageAvif))
+	for range maxTimeouts {
+		runJobs(r)
+	}
+	assert.Zero(t, r.outbox.Count(""))
+	assert.Contains(t, w.sent[len(w.sent)-1].Text, "attachment of an earlier Garmin message could not be forwarded")
+	assert.False(t, timedOut(fmt.Errorf("x: %w", &net.OpError{Op: "dial", Err: context.DeadlineExceeded})))
+}
+
+func TestMessagesStayInOrder(t *testing.T) {
+	r, g, w := testRelay(t, baseConfig())
+	ctx := context.Background()
+	g.err = &gm.APIError{StatusCode: 503}
+	r.handleWAMessage(ctx, waMsg(t, textFrom(dadChat, "A1", "Go east")))
+	old := onlyJob(r)
+	old.WA.Timestamp = time.Now().Add(-time.Hour).Unix()
+	g.err = nil
+	r.handleWAMessage(ctx, waMsg(t, textFrom(dadChat, "A2", "No, stay")))
+	assert.Empty(t, g.sent, "a new message waits behind the old one")
+	for _, j := range r.outbox.Due(ToGarmin) {
+		r.runJob(ctx, j)
+	}
+	require.Len(t, g.sent, 2)
+	assert.Contains(t, g.sent[0].Body, "Go east")
+	assert.Contains(t, g.sent[0].Body, "(sent ")
+	assert.Equal(t, "No, stay", g.sent[1].Body)
+
+	// The backoff of an older one does not let a younger one pass.
+	w.err = errDown
+	r.handleGarminMessage(ctx, garminMsg("+4711111111", "one"))
+	r.handleGarminMessage(ctx, garminMsg("+4711111111", "two"))
+	w.err = nil
+	for _, j := range r.outbox.jobs {
+		if *j.Msg.MessageBody == "one" {
+			j.Next = time.Now().Add(time.Hour)
+		}
+	}
+	due := r.outbox.Due(ToWhatsApp)
+	require.Len(t, due, 2)
+	assert.Equal(t, "one", *due[0].Msg.MessageBody)
+}
+
+func TestStoppingMidRetryDoesNotRepeatTheAttachment(t *testing.T) {
+	r, g, w := testRelay(t, baseConfig())
+	g.media = []byte("ogg")
+	w.err = errDown
+	r.handleGarminMessage(context.Background(), garminMediaMsg("listen", gm.MediaTypeAudioOgg))
+	j := *onlyJob(r)
+	j.Part = WholeMessage
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	w.voices, w.err = nil, nil
+	w.textErr = context.Canceled
+	r.runJob(ctx, j)
+	require.Len(t, w.voices, 1)
+	r = restarted(r, g, w)
+	assert.Equal(t, OnlyText, onlyJob(r).Part)
+	assert.Zero(t, onlyJob(r).Attempts)
+	w.textErr = nil
+	runJobs(r)
+	assert.Len(t, w.voices, 1)
+	assert.Contains(t, w.sent[len(w.sent)-1].Text, "listen")
 }
 
 func TestWhatsAppMessageWaitsForGarmin(t *testing.T) {
@@ -218,13 +303,7 @@ func TestCatchUp(t *testing.T) {
 		historyMsg("+4700000000", "own", now.Add(-30*time.Minute)),
 		historyMsg("+4711111111", "ancient", now.Add(-50*time.Hour)),
 	}}
-	drain := func() {
-		for len(r.garminQ) > 0 {
-			r.handleGarminMessage(context.Background(), <-r.garminQ)
-		}
-	}
 	require.NoError(t, r.catchUp(context.Background()))
-	drain()
 	assert.Empty(t, w.sent, "messages from before the first run are never relayed")
 
 	r.state.update(func(d *stateData) {
@@ -236,7 +315,6 @@ func TestCatchUp(t *testing.T) {
 	assert.WithinDuration(t, now.Add(-90*time.Hour), synced, time.Second, "a failed look is repeated in full")
 	g.convErr = nil
 	require.NoError(t, r.catchUp(context.Background()))
-	drain()
 	require.Len(t, w.sent, 2)
 	assert.Contains(t, w.sent[0].Text, "first")
 	assert.Contains(t, w.sent[1].Text, "second")
@@ -244,7 +322,46 @@ func TestCatchUp(t *testing.T) {
 
 	r = restarted(r, g, w)
 	require.NoError(t, r.catchUp(context.Background()))
-	assert.Empty(t, r.garminQ, "each is found once, also after a restart")
+	assert.Len(t, w.sent, 2, "each is found once, also after a restart")
+}
+
+// One failing request does not keep the rest from the chat, nor does a stop
+// lose what was not reached yet.
+func TestCatchUpWithFailures(t *testing.T) {
+	r, g, w := testRelay(t, baseConfig())
+	now := time.Now()
+	g.convs = map[uuid.UUID][]gm.ConversationMessageModel{
+		uuid.New(): {historyMsg("+4711111111", "found", now.Add(-10*time.Hour))},
+		uuid.New(): nil,
+	}
+	for id, msgs := range g.convs {
+		if msgs == nil {
+			g.detailErr = map[uuid.UUID]error{id: &gm.APIError{StatusCode: 503}}
+		}
+	}
+	g.statusErr = &gm.APIError{StatusCode: 500}
+	start := now.Add(-20 * time.Hour)
+	r.state.update(func(d *stateData) { d.Baseline, d.SyncedAt = start, start })
+
+	stopped, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.Error(t, r.catchUp(stopped))
+	assert.Empty(t, w.sent)
+	r = restarted(r, g, w)
+
+	require.Error(t, r.catchUp(context.Background()))
+	require.Len(t, w.sent, 1)
+	_, synced := r.state.sync()
+	assert.WithinDuration(t, start, synced, time.Second, "the unread conversation is looked at again")
+
+	for id := range g.detailErr {
+		g.detailErr[id] = &gm.APIError{StatusCode: 403}
+	}
+	g.statusErr = nil
+	require.NoError(t, r.catchUp(context.Background()), "one that is gone does not hold up the rest for good")
+	_, synced = r.state.sync()
+	assert.WithinDuration(t, time.Now(), synced, time.Minute)
+	assert.Len(t, w.sent, 1)
 }
 
 func TestCatchUpOffForgetsTheTimeInBetween(t *testing.T) {
@@ -294,6 +411,70 @@ func TestDeliveryStatus(t *testing.T) {
 	assert.Equal(t, dadChat+" A3 ❌", w.reactions[2])
 	assert.Contains(t, w.sent[len(w.sent)-1].Text, "Garmin could not deliver “lost”")
 	assert.Equal(t, HistoryFailed, r.history.List()[0].Status)
+}
+
+func TestDeliveryStatusWaitsForWhatsApp(t *testing.T) {
+	r, g, w := testRelay(t, baseConfig())
+	ctx := context.Background()
+	dad := gm.PhoneToHermesUserID("+4711111111")
+	g.nextID = uuid.New()
+	r.handleWAMessage(ctx, waMsg(t, textFrom(dadChat, "A1", "Meet at the hut")))
+	w.err = errDown
+	r.onGarminStatus(ctx, g.nextID, dad, gm.MessageStatusExpired)
+	assert.Empty(t, w.reactions)
+	r = restarted(r, g, w)
+	w.err = nil
+	r.showPending(ctx)
+	r.showPending(ctx)
+	require.Len(t, w.sent, 1)
+	assert.Contains(t, w.sent[0].Text, "could not deliver “Meet at the hut”")
+	assert.Equal(t, []string{dadChat + " A1 ❌"}, w.reactions)
+
+	// Another device got it after all; a later failure no longer matters.
+	r.onGarminStatus(ctx, g.nextID, dad, gm.MessageStatusDelivered)
+	r.onGarminStatus(ctx, g.nextID, dad, gm.MessageStatusUndeliverable)
+	assert.Equal(t, []string{dadChat + " A1 ❌", dadChat + " A1 ✅"}, w.reactions)
+	assert.Equal(t, HistoryDelivered, r.history.List()[0].Status)
+}
+
+func TestCountsAndLogsSurviveARestart(t *testing.T) {
+	r, g, w := testRelay(t, baseConfig())
+	r.handleGarminMessage(context.Background(), garminMsg("+4711111111", "hi"))
+	r = restarted(r, g, w)
+	assert.Equal(t, 1, r.stats.snapshot().GarminToWhatsApp)
+	assert.False(t, r.stats.snapshot().Since.IsZero())
+
+	path := filepath.Join(t.TempDir(), "sub", "logs.jsonl")
+	run := func(msgs ...string) []string {
+		b := NewLogBuffer(5)
+		log := slog.New(b.Handler(slog.DiscardHandler))
+		log.Info("early " + msgs[0]) // before the file is known
+		require.NoError(t, b.Persist(path))
+		for _, m := range msgs {
+			log.Info(m, "k", "v")
+			log.Debug("secret")
+		}
+		var out []string
+		for _, e := range b.Entries() {
+			out = append(out, e.Message)
+		}
+		return out
+	}
+	assert.Equal(t, []string{"early a", "a"}, run("a"))
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, _ = f.WriteString(`{"time":"20`) // cut off by a crash
+	_ = f.Close()
+	assert.Equal(t, []string{"early a", "a", "early b", "b"}, run("b"))
+	many := make([]string, 40)
+	for i := range many {
+		many[i] = fmt.Sprint(i)
+	}
+	assert.Equal(t, many[35:], run(many...))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Less(t, strings.Count(string(data), "\n"), 16, "the file stays small")
+	assert.NotContains(t, string(data), "secret")
 }
 
 func TestCommands(t *testing.T) {
@@ -350,6 +531,7 @@ func TestStateOfAnotherAccountIsNotUsed(t *testing.T) {
 func TestHistoryKeepsAndClears(t *testing.T) {
 	dir := t.TempDir()
 	h := OpenHistory(dir, 7, discardLog())
+	assert.Same(t, h, OpenHistory(dir, 7, discardLog()), "the relay and the page share one")
 	for i := range maxHistory + 5 {
 		h.Add(HistoryEntry{Text: fmt.Sprint(i)})
 		if i == 0 {
@@ -362,6 +544,7 @@ func TestHistoryKeepsAndClears(t *testing.T) {
 	h.entries[0].Time = time.Now().Add(-8 * 24 * time.Hour)
 	assert.Len(t, h.List(), maxHistory-1)
 
+	forgetHistory(dir)
 	assert.Len(t, OpenHistory(dir, 7, discardLog()).List(), 1)
 	assert.Nil(t, OpenHistory(dir, 0, discardLog()))
 	assert.NoFileExists(t, filepath.Join(dir, "history.json"), "turning it off deletes it")

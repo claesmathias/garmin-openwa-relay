@@ -51,7 +51,7 @@ type HermesSignalR struct {
 	// before the state was looked at.
 	attempts atomic.Int64
 
-	mu      sync.Mutex
+	mu      sync.Mutex // guards the fields below, and client
 	stopped bool
 	open    bool // onOpen was called, and onClose not since
 	cancel  context.CancelFunc
@@ -111,10 +111,9 @@ func (sr *HermesSignalR) OnRaw(handler func(method string, raw json.RawMessage))
 func (sr *HermesSignalR) Start(ctx context.Context) error {
 	sr.mu.Lock()
 	sr.stopped = false
-	sr.mu.Unlock()
-
 	ctx, cancel := context.WithCancel(ctx)
 	sr.cancel = cancel
+	sr.mu.Unlock()
 
 	receiver := &hermesReceiver{sr: sr}
 
@@ -135,7 +134,9 @@ func (sr *HermesSignalR) Start(ctx context.Context) error {
 		return fmt.Errorf("creating SignalR client: %w", err)
 	}
 
+	sr.mu.Lock()
 	sr.client = client
+	sr.mu.Unlock()
 
 	// Start is non-blocking — wait for actual connection.
 	client.Start()
@@ -161,8 +162,14 @@ func (sr *HermesSignalR) Start(ctx context.Context) error {
 			return nil
 		case <-tick.C:
 		}
-		state, n := client.State(), sr.attempts.Load()
-		if state != signalr.ClientConnected || n != attempt {
+		// First the attempts: the library holds the lock State needs for as
+		// long as it is connecting.
+		n := sr.attempts.Load()
+		if n != attempt {
+			sr.setOpen(false)
+		}
+		state := client.State()
+		if state != signalr.ClientConnected {
 			sr.setOpen(false)
 		}
 		switch state {
@@ -197,13 +204,19 @@ func (sr *HermesSignalR) setOpen(open bool) {
 	}
 }
 
+// connectTimeout limits the negotiation and, separately, opening the
+// WebSocket. A variable for tests.
+var connectTimeout = 30 * time.Second
+
 // connect performs SignalR negotiate and creates a WebSocket connection.
 // This mirrors the Python signalrcore approach: negotiate to get connectionId,
 // then open a WebSocket directly (ignoring the server's availableTransports list).
 func (sr *HermesSignalR) connect(ctx context.Context, hubURL string) (signalr.Connection, error) {
 	sr.attempts.Add(1)
 	sr.logger.Log(context.TODO(), LevelTrace, "SignalR connector: requesting access token")
-	token, err := sr.auth.AccessTokenFactory(ctx)
+	negCtx, negCancel := context.WithTimeout(ctx, connectTimeout)
+	defer negCancel()
+	token, err := sr.auth.AccessTokenFactory(negCtx)
 	if err != nil {
 		return nil, fmt.Errorf("getting access token: %w", err)
 	}
@@ -216,7 +229,7 @@ func (sr *HermesSignalR) connect(ctx context.Context, hubURL string) (signalr.Co
 	negotiateURL := hubURL + "/negotiate"
 	sr.logger.Log(context.TODO(), LevelTrace, "SignalR connector: negotiate", "url", negotiateURL)
 
-	negReq, err := http.NewRequestWithContext(ctx, "POST", negotiateURL, nil)
+	negReq, err := http.NewRequestWithContext(negCtx, "POST", negotiateURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("creating negotiate request: %w", err)
 	}
@@ -228,7 +241,10 @@ func (sr *HermesSignalR) connect(ctx context.Context, hubURL string) (signalr.Co
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("reading the negotiate response: %w", err)
+	}
 	sr.logger.Log(context.TODO(), LevelTrace, "SignalR connector: negotiate response",
 		"status", resp.StatusCode, "body", truncate(string(body), 2000))
 
@@ -279,8 +295,16 @@ func (sr *HermesSignalR) connect(ctx context.Context, hubURL string) (signalr.Co
 	}
 
 	sr.logger.Log(context.TODO(), LevelTrace, "SignalR connector: opening WebSocket", "url", wsURL.String())
-	conn, err := signalr.NewWebSocketConnection(ctx, wsURL, connID, headers)
+	// The connection lives as long as its context, so no plain timeout: that
+	// would end it.
+	wsCtx, wsCancel := context.WithCancel(ctx)
+	timer := time.AfterFunc(connectTimeout, wsCancel)
+	conn, err := signalr.NewWebSocketConnection(wsCtx, wsURL, connID, headers)
+	if !timer.Stop() && err == nil {
+		err = context.DeadlineExceeded
+	}
 	if err != nil {
+		wsCancel()
 		return nil, fmt.Errorf("WebSocket dial: %w", err)
 	}
 	sr.logger.Log(context.TODO(), LevelTrace, "SignalR connector: connected", "connectionId", conn.ConnectionID())
@@ -291,31 +315,38 @@ func (sr *HermesSignalR) connect(ctx context.Context, hubURL string) (signalr.Co
 func (sr *HermesSignalR) Stop() {
 	sr.mu.Lock()
 	sr.stopped = true
+	cancel := sr.cancel
 	sr.mu.Unlock()
 
-	if sr.cancel != nil {
-		sr.cancel()
+	if cancel != nil {
+		cancel()
 	}
 
 	sr.logger.Debug("SignalR disconnected")
 	sr.setOpen(false)
 }
 
+func (sr *HermesSignalR) currentClient() signalr.Client {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	return sr.client
+}
+
 // Client-to-server invocations
 
 // MarkAsDelivered invokes MarkAsDelivered on the server.
 func (sr *HermesSignalR) MarkAsDelivered(conversationID, messageID uuid.UUID) {
-	if sr.client != nil {
+	if client := sr.currentClient(); client != nil {
 		sr.logger.Debug("SignalR Send", "method", "MarkAsDelivered", "conversationId", conversationID, "messageId", messageID)
-		sr.client.Send("MarkAsDelivered", conversationID.String(), messageID.String())
+		client.Send("MarkAsDelivered", conversationID.String(), messageID.String())
 	}
 }
 
 // MarkAsRead invokes MarkAsRead on the server.
 func (sr *HermesSignalR) MarkAsRead(conversationID, messageID uuid.UUID) {
-	if sr.client != nil {
+	if client := sr.currentClient(); client != nil {
 		sr.logger.Debug("SignalR Send", "method", "MarkAsRead", "conversationId", conversationID, "messageId", messageID)
-		sr.client.Send("MarkAsRead", conversationID.String(), messageID.String())
+		client.Send("MarkAsRead", conversationID.String(), messageID.String())
 	}
 }
 
@@ -323,9 +354,9 @@ func (sr *HermesSignalR) MarkAsRead(conversationID, messageID uuid.UUID) {
 // and returns a channel that will receive the result.
 func (sr *HermesSignalR) QueryNetworkProperties() <-chan *NetworkPropertiesResponse {
 	ch := make(chan *NetworkPropertiesResponse, 1)
-	if sr.client != nil {
+	if client := sr.currentClient(); client != nil {
 		sr.logger.Debug("SignalR Invoke", "method", "NetworkProperties")
-		result := <-sr.client.Invoke("NetworkProperties")
+		result := <-client.Invoke("NetworkProperties")
 		if result.Error != nil {
 			sr.logger.Error("NetworkProperties invocation error", "error", result.Error)
 			close(ch)

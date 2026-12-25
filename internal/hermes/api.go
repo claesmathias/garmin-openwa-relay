@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -442,6 +443,10 @@ func (api *HermesAPI) UpdateMedia(ctx context.Context, req UpdateMediaRequest) (
 	return &result, nil
 }
 
+// ErrNoUploadURL is returned by SendMediaMessage when Garmin took the message
+// but gave no address to upload its file to.
+var ErrNoUploadURL = errors.New("no address from Garmin to upload the attachment to; the message may have arrived without it")
+
 // SendMediaMessage sends a message with a media attachment (convenience method).
 func (api *HermesAPI) SendMediaMessage(ctx context.Context, to []string, body string, fileData []byte, mediaType MediaType, opts ...SendMessageOption) (*SendMessageV2Response, error) {
 	params := &sendMessageParams{}
@@ -457,14 +462,24 @@ func (api *HermesAPI) SendMediaMessage(ctx context.Context, to []string, body st
 	if err != nil {
 		return nil, err
 	}
-	if result.SignedUploadUrl != nil {
-		if err := api.UploadMedia(ctx, result.SignedUploadUrl, fileData); err != nil {
+	if result.SignedUploadUrl == nil {
+		// Seen as a success, the message would point to a file that is not there.
+		return nil, ErrNoUploadURL
+	}
+	// The message exists now: try hard to complete it.
+	for i := 0; ; i++ {
+		err = api.UploadMedia(ctx, result.SignedUploadUrl, fileData)
+		if err == nil {
+			return result, nil
+		}
+		if i == 2 || ctx.Err() != nil {
 			return nil, fmt.Errorf("uploading media: %w", err)
 		}
-	} else {
-		api.logger.Warn("Server did not return signedUploadUrl for media message", "messageId", result.MessageID)
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
 	}
-	return result, nil
 }
 
 // ----- status updates --------------------------------------------------------

@@ -42,10 +42,12 @@ type fakeGarmin struct {
 	lookups   int
 	media     []byte // returned by DownloadMedia
 
-	nextID   uuid.UUID // the ID given to sent messages
-	convs    map[uuid.UUID][]gm.ConversationMessageModel
-	convErr  error
-	statuses []gm.StatusReceiptsForMessage
+	nextID    uuid.UUID // the ID given to sent messages
+	convs     map[uuid.UUID][]gm.ConversationMessageModel
+	convErr   error
+	statusErr error
+	detailErr map[uuid.UUID]error
+	statuses  []gm.StatusReceiptsForMessage
 }
 
 func (f *fakeGarmin) GetConversations(context.Context, ...gm.GetConversationsOption) (*gm.GetConversationsModel, error) {
@@ -59,7 +61,7 @@ func (f *fakeGarmin) GetConversations(context.Context, ...gm.GetConversationsOpt
 }
 
 func (f *fakeGarmin) GetUpdatedStatuses(context.Context, time.Time, ...gm.GetUpdatedStatusesOption) (*gm.GetUpdatedStatusesResponse, error) {
-	return &gm.GetUpdatedStatusesResponse{StatusReceiptsForMessages: f.statuses}, nil
+	return &gm.GetUpdatedStatusesResponse{StatusReceiptsForMessages: f.statuses}, f.statusErr
 }
 
 func (f *fakeGarmin) SendMessage(_ context.Context, to []string, body string, _ ...gm.SendMessageOption) (*gm.SendMessageV2Response, error) {
@@ -91,6 +93,9 @@ func (f *fakeGarmin) DownloadMedia(context.Context, uuid.UUID, uuid.UUID, uuid.U
 }
 
 func (f *fakeGarmin) GetConversationDetail(_ context.Context, id uuid.UUID, _ ...gm.GetConversationDetailOption) (*gm.ConversationDetailModel, error) {
+	if err := f.detailErr[id]; err != nil {
+		return nil, err
+	}
 	if msgs, ok := f.convs[id]; ok {
 		return &gm.ConversationDetailModel{Messages: msgs}, nil
 	}
@@ -130,10 +135,14 @@ type fakeWA struct {
 	noCaption bool
 	err       error // of sending
 	imageErr  error
+	textErr   error
 	reactions []string
 }
 
 func (f *fakeWA) React(_ context.Context, chat, id, emoji string) error {
+	if f.err != nil {
+		return f.err
+	}
 	f.reactions = append(f.reactions, chat+" "+id+" "+emoji)
 	return nil
 }
@@ -143,6 +152,9 @@ func (f *fakeWA) SendText(_ context.Context, to, content string) (string, error)
 	defer f.mu.Unlock()
 	if f.err != nil {
 		return "", f.err
+	}
+	if f.textErr != nil && !strings.HasPrefix(content, "[") { // not from SendImage or SendVoiceNote
+		return "", f.textErr
 	}
 	f.n++
 	f.sent = append(f.sent, sentWA{To: to, Text: content})

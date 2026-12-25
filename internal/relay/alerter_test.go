@@ -140,7 +140,8 @@ func TestAlertsConfigCheck(t *testing.T) {
 
 func TestWhatsAppWatch(t *testing.T) {
 	var alerts, backs int
-	w := waWatch{alert: func(time.Duration, string) { alerts++ }, back: func() { backs++ }}
+	held := false
+	w := waWatch{alert: func(time.Duration, string) bool { alerts++; return !held }, back: func() { backs++ }}
 	t0 := time.Now()
 	at := func(m int, ready bool) { w.checked(ready, "", t0.Add(time.Duration(m)*time.Minute)) }
 	at(0, true)
@@ -155,8 +156,14 @@ func TestWhatsAppWatch(t *testing.T) {
 	at(9, true)
 	assert.Equal(t, 2, backs)
 	at(10, false)
+	held = true // by the cooldown
 	at(15, false)
-	assert.Equal(t, 2, alerts)
+	at(16, false)
+	assert.Equal(t, 3, alerts, "tried again until it goes out")
+	held = false
+	at(17, false)
+	at(18, false)
+	assert.Equal(t, 4, alerts)
 }
 
 func TestFailedRelayAlerts(t *testing.T) {
@@ -164,14 +171,13 @@ func TestFailedRelayAlerts(t *testing.T) {
 	cfg := baseConfig()
 	r, _, _ := testRelay(t, cfg)
 	r.alerter = NewAlerter(AlertsConfig{Ntfy: NtfyConfig{URL: ntfy.URL + "/t"}}, nil, r.state, discardLog())
-	r.Failed(errDown)
+	reportFailure(r.alerter, r.state, errDown)
 	assert.Empty(t, got, "may pass on its own")
 	r.state.update(func(d *stateData) { d.FailingSince = time.Now().Add(-20 * time.Minute) })
-	r.Failed(errDown)
+	reportFailure(r.alerter, r.state, errDown)
 	assert.Contains(t, (<-got).body, "not been able to start for 20 min")
-	r.state.working()
-	r.state.alertFailed(AlertNotRunning)
-	r.Failed(io.ErrNoProgress)
+	assert.False(t, reportFailure(r.alerter, r.state, errDown), "held back by the cooldown")
+	assert.True(t, reportFailure(r.alerter, r.state, io.ErrNoProgress))
 	assert.Contains(t, (<-got).body, "is not running", "needs someone at once")
 }
 

@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,10 +19,6 @@ import (
 
 	gm "garmin-openwa-relay/internal/hermes"
 )
-
-// mediaTries is how often an attachment is tried while the other side does
-// answer, before the text goes without it: some files are refused every time.
-const mediaTries = 2
 
 // Job is a delivery that failed on something that may pass, and is tried again.
 type Job struct {
@@ -35,13 +33,36 @@ type Job struct {
 	Garmin    string    `json:"garmin"` // the Garmin sender or recipient
 
 	// To WhatsApp.
-	Msg      *gm.MessageModel `json:"msg,omitempty"`
-	Label    string           `json:"label,omitempty"`
-	TextOnly bool             `json:"text_only,omitempty"` // the attachment is posted
+	Msg   *gm.MessageModel `json:"msg,omitempty"`
+	Label string           `json:"label,omitempty"`
+	Part  Part             `json:"part,omitempty"`
 
 	// To Garmin.
 	WA  *WAMessage     `json:"wa,omitempty"`
 	IDs *gm.MessageIDs `json:"ids,omitempty"`
+	// Timeouts counts the tries that timed out after a connection was made.
+	Timeouts int `json:"timeouts,omitempty"`
+	// Told is set when the chat knows that the message waits.
+	Told bool `json:"told,omitempty"`
+}
+
+// Part is what is left to post of a Garmin message.
+type Part string
+
+const (
+	WholeMessage Part = ""
+	OnlyText     Part = "text"  // the attachment is posted
+	OnlyMedia    Part = "media" // the text is posted
+)
+
+// maxTimeouts is how often posting an attachment may time out on a WhatsApp
+// that does answer: it may well be posted each time.
+const maxTimeouts = 5
+
+// sameWay reports whether two jobs go to the same place, where they should
+// arrive in order. An attachment whose text is posted has lost its place.
+func (j *Job) sameWay(to, chat, garmin string) bool {
+	return j.To == to && j.Part != OnlyMedia && (to == ToWhatsApp && j.Chat == chat || to == ToGarmin && j.Garmin == garmin)
 }
 
 // Outbox keeps the jobs, each in a file of its own under outbox/ in the
@@ -51,12 +72,14 @@ type Outbox struct {
 	dir  string
 	log  *slog.Logger
 	jobs map[string]*Job
-	wake chan struct{}
+	wake map[string]chan struct{} // by side
 }
 
 // OpenOutbox reads the jobs a previous run left.
 func OpenOutbox(sessionDir string, log *slog.Logger) *Outbox {
-	o := &Outbox{dir: filepath.Join(sessionDir, "outbox"), log: log, jobs: map[string]*Job{}, wake: make(chan struct{}, 1)}
+	o := &Outbox{dir: filepath.Join(sessionDir, "outbox"), log: log, jobs: map[string]*Job{}, wake: map[string]chan struct{}{
+		ToWhatsApp: make(chan struct{}, 1), ToGarmin: make(chan struct{}, 1),
+	}}
 	files, _ := filepath.Glob(filepath.Join(o.dir, "*.json"))
 	for _, f := range files {
 		var j Job
@@ -92,19 +115,57 @@ func (o *Outbox) Add(j Job, err error) {
 	o.saveLocked(&j)
 }
 
+// AddBehind queues a job if others wait to go the same way, and makes all of
+// those due now: a new message must not overtake older ones, and is the
+// occasion to try them again.
+func (o *Outbox) AddBehind(j Job) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	now, waiting := time.Now(), false
+	for _, x := range o.jobs {
+		if x.sameWay(j.To, j.Chat, j.Garmin) {
+			waiting = true
+			x.Next = now
+		}
+	}
+	if !waiting {
+		return false
+	}
+	j.ID, j.Created, j.Next = uuid.NewString(), now, now
+	o.jobs[j.ID] = &j
+	o.saveLocked(&j)
+	o.wakeUp(j.To)
+	return true
+}
+
+func (o *Outbox) wakeUp(to string) {
+	select {
+	case o.wake[to] <- struct{}{}:
+	default:
+	}
+}
+
 // outboxDelay is how long to wait after n failed retries: 30s, doubling, at
 // most 15 minutes.
 func outboxDelay(n int) time.Duration {
 	return min(30*time.Second<<min(n, 10), 15*time.Minute)
 }
 
-// Due returns the jobs to try now, oldest first.
-func (o *Outbox) Due() []Job {
+// Due returns the jobs for one side to try now, oldest first. When one is due,
+// the older ones that go the same way are too, so that it does not overtake them.
+func (o *Outbox) Due(to string) []Job {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	var due []Job
 	for _, j := range o.jobs {
-		if !time.Now().Before(j.Next) {
+		if j.To == to && !time.Now().Before(j.Next) {
+			due = append(due, *j)
+		}
+	}
+	for _, j := range o.jobs {
+		if j.To == to && time.Now().Before(j.Next) && slices.ContainsFunc(due, func(d Job) bool {
+			return j.Created.Before(d.Created) && j.sameWay(d.To, d.Chat, d.Garmin) && d.Part != OnlyMedia
+		}) {
 			due = append(due, *j)
 		}
 	}
@@ -118,6 +179,14 @@ func (o *Outbox) Again(j Job, err error) {
 	defer o.mu.Unlock()
 	j.Attempts++
 	j.Next, j.LastError = time.Now().Add(outboxDelay(j.Attempts)), err.Error()
+	o.jobs[j.ID] = &j
+	o.saveLocked(&j)
+}
+
+// Keep saves a job whose try was cut short, without counting that.
+func (o *Outbox) Keep(j Job) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	o.jobs[j.ID] = &j
 	o.saveLocked(&j)
 }
@@ -147,15 +216,12 @@ func (o *Outbox) Count(chat string) (n int) {
 // Kick makes the jobs for one side due now: it is reachable again.
 func (o *Outbox) Kick(to string) {
 	o.mu.Lock()
+	defer o.mu.Unlock()
 	for _, j := range o.jobs {
 		if j.To == to {
 			j.Next = time.Now()
+			defer o.wakeUp(to)
 		}
-	}
-	o.mu.Unlock()
-	select {
-	case o.wake <- struct{}{}:
-	default:
 	}
 }
 
@@ -170,28 +236,36 @@ func retryable(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || Transient(err)
 }
 
+// timedOut reports whether err is a request that was sent, as far as known, but
+// not answered in time. That the other side could not be reached is not.
+func timedOut(err error) bool {
+	if op := (*net.OpError)(nil); errors.As(err, &op) && op.Op == "dial" {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded)
+}
+
 // willRetry reports whether a delivery that failed with err goes to the outbox.
 func (r *Relay) willRetry(err error) bool {
 	return err != nil && r.cfg.Forwarding.RetryHours > 0 && retryable(err)
 }
 
-// outboxWorker tries the waiting deliveries again.
-func (r *Relay) outboxWorker(ctx context.Context) {
+// outboxWorker tries the waiting deliveries to one side again. Each side has
+// its own, so that one that hangs does not hold up the other.
+func (r *Relay) outboxWorker(ctx context.Context, to string) {
 	tick := time.NewTicker(10 * time.Second)
 	defer tick.Stop()
 	for {
-		for _, j := range r.outbox.Due() {
+		for _, j := range r.outbox.Due(to) {
 			if ctx.Err() != nil {
 				return
 			}
-			c, cancel := context.WithTimeout(ctx, 2*time.Minute)
-			r.runJob(c, j)
-			cancel()
+			r.runJob(ctx, j)
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-r.outbox.wake:
+		case <-r.outbox.wake[to]:
 		case <-tick.C:
 		}
 	}
@@ -199,7 +273,7 @@ func (r *Relay) outboxWorker(ctx context.Context) {
 
 // runJob tries one waiting delivery.
 func (r *Relay) runJob(ctx context.Context, j Job) {
-	log := r.log.With("chat", j.Chat, "to", j.To, "attempt", j.Attempts+2)
+	log := r.log.With("chat", j.Chat, "to", j.To, "attempt", j.Attempts+1)
 	if !r.knownChat(j.Chat) {
 		log.Warn("Dropping a waiting message: its chat is no longer configured")
 		r.history.SetStatus(j.HistoryID, HistoryDropped, errors.New("the chat is no longer configured"))
@@ -208,46 +282,81 @@ func (r *Relay) runJob(ctx context.Context, j Job) {
 	}
 	var again error
 	if j.To == ToWhatsApp {
-		res := r.postGarminMessage(ctx, log.With("garmin_msg", j.Msg.MessageID), *j.Msg, j.Garmin, j.Chat, j.Label, j.TextOnly, j.Attempts >= mediaTries)
-		j.TextOnly = res.textOnly
-		if again = res.again; again == nil {
-			r.stats.garminToWA(res.posted)
-			if res.posted {
-				r.history.SetStatus(j.HistoryID, HistorySent, res.err)
-				r.markDelivered(j.Msg.ConversationID, j.Msg.MessageID)
-			} else {
-				r.history.SetStatus(j.HistoryID, HistoryFailed, res.err)
-			}
-		}
+		again = r.runWhatsAppJob(ctx, log, &j)
 	} else {
-		err := r.sendToGarmin(ctx, []string{j.Garmin}, j.WA, *j.IDs, j.HistoryID)
-		if r.willRetry(err) {
-			again = err
-		} else {
-			r.finishToGarmin(ctx, log.With("garmin_to", j.Garmin), j.WA, j.HistoryID, err)
-		}
+		again = r.runGarminJob(ctx, log, &j)
 	}
 	if again == nil {
 		r.outbox.Done(j.ID)
 		return
 	}
-	if ctx.Err() != nil && errors.Is(again, context.Canceled) {
-		return // the relay is stopping: not the delivery's fault, it stays as it is
+	if ctx.Err() != nil {
+		r.outbox.Keep(j) // the relay is stopping: not the delivery's fault
+		return
+	}
+	if timedOut(again) {
+		j.Timeouts++
 	}
 	limit := time.Duration(r.cfg.Forwarding.RetryHours) * time.Hour
-	if time.Since(j.Created) < limit {
-		log.Warn("Delivery failed again; it stays queued", "error", again)
+	if time.Since(j.Created) < limit && (j.Part != OnlyMedia || j.Timeouts < maxTimeouts) {
+		log.Warn("Delivery failed; it stays queued", "error", again)
+		r.history.SetStatus(j.HistoryID, HistoryWaiting, again)
+		if j.To == ToGarmin && !j.Told {
+			j.Told = true
+			r.tellWaiting(ctx, j.WA)
+		}
 		r.outbox.Again(j, again)
 		return
 	}
-	log.Error("Giving up on a delivery", "tried_for", limit.String(), "error", again)
+	log.Error("Giving up on a delivery", "tried_for", time.Since(j.Created).Round(time.Second).String(), "error", again)
 	r.outbox.Done(j.ID)
 	r.history.SetStatus(j.HistoryID, HistoryFailed, again)
-	if j.To == ToWhatsApp {
-		r.stats.garminToWA(false)
-		r.alerter.Send(AlertGivenUp, "A Garmin message from "+firstNonEmpty(j.Label, j.Garmin)+" could not be delivered to WhatsApp: "+again.Error())
+	if j.To == ToGarmin {
+		r.stats.waToGarmin(false)
+		_ = r.notify(ctx, j.Chat, "Gave up delivering to Garmin: “"+j.WA.Summary()+"” ("+again.Error()+")")
 		return
 	}
-	r.stats.waToGarmin(false)
-	r.notify(ctx, j.Chat, "Gave up delivering to Garmin: “"+snippet(j.WA.Text(), 60)+"” ("+again.Error()+")")
+	if j.Part == OnlyMedia {
+		_ = r.notify(ctx, j.Chat, "The attachment of an earlier Garmin message could not be forwarded.")
+	} else {
+		r.stats.garminToWA(false)
+	}
+	r.alerter.Send(AlertGivenUp, "A Garmin message from "+firstNonEmpty(j.Label, j.Garmin)+" could not be delivered to WhatsApp: "+again.Error())
+}
+
+func (r *Relay) runWhatsAppJob(ctx context.Context, log *slog.Logger, j *Job) (again error) {
+	before := j.Part
+	res := r.postGarminMessage(ctx, log.With("garmin_msg", j.Msg.MessageID), *j.Msg, j.Garmin, j.Chat, j.Label, before)
+	j.Part = res.left
+	if before != OnlyMedia && (res.again == nil || res.left == OnlyMedia) { // the message itself is dealt with
+		r.stats.garminToWA(res.posted)
+		if res.posted {
+			r.markDelivered(j.Msg.ConversationID, j.Msg.MessageID)
+		}
+	}
+	if res.again == nil {
+		status := HistorySent
+		if !res.posted {
+			status = HistoryFailed
+		}
+		r.history.SetStatus(j.HistoryID, status, res.err)
+	}
+	return res.again
+}
+
+func (r *Relay) runGarminJob(ctx context.Context, log *slog.Logger, j *Job) (again error) {
+	c, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	err := r.sendToGarmin(c, []string{j.Garmin}, j.WA, *j.IDs, j.HistoryID)
+	if r.willRetry(err) {
+		return err
+	}
+	r.finishToGarmin(ctx, log.With("garmin_to", j.Garmin), j.WA, j.HistoryID, err)
+	return nil
+}
+
+// tellWaiting tells a chat that m is kept until Garmin can be reached.
+func (r *Relay) tellWaiting(ctx context.Context, m *WAMessage) {
+	_ = r.notify(ctx, m.Chat(), fmt.Sprintf("Garmin can't be reached now. “%s” is kept, and sent as soon as it can be, for up to %d hours.",
+		m.Summary(), r.cfg.Forwarding.RetryHours))
 }

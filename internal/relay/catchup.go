@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -36,29 +37,35 @@ func (r *Relay) catchUpWorker(ctx context.Context) {
 		case <-r.catchUpNow:
 		case <-t.C:
 		}
-		c, cancel := context.WithTimeout(ctx, 5*time.Minute)
-		err := r.catchUp(c)
-		cancel()
+		err := r.catchUp(ctx)
 		next := catchUpInterval
 		if err != nil && ctx.Err() == nil {
-			r.log.Warn("Could not look for missed Garmin messages; trying again", "in", catchUpRetry.String(), "error", err)
+			r.log.Warn("Looking for missed Garmin messages did not fully work; trying again", "in", catchUpRetry.String(), "error", err)
 			next = catchUpRetry
 		}
 		t.Reset(next)
 	}
 }
 
-// catchUp queues the Garmin messages that came in while the relay was not
-// connected, and picks up missed delivery reports.
+// lookForMissed makes catchUpWorker look now.
+func (r *Relay) lookForMissed() {
+	select {
+	case r.catchUpNow <- struct{}{}:
+	default:
+	}
+}
+
+// catchUp forwards the Garmin messages that came in while the relay was not
+// connected, and picks up missed delivery reports. One request that fails does
+// not stop the rest, but the next look starts at the same time again.
 func (r *Relay) catchUp(ctx context.Context) error {
 	start := time.Now()
-	if err := r.catchUpStatuses(ctx); err != nil {
-		return err
-	}
+	r.showPending(ctx)
+	errs := []error{r.catchUpStatuses(ctx)}
 	if r.cfg.Forwarding.CatchUpHours <= 0 {
 		// Nothing from this time is wanted if it is turned on later.
 		r.state.update(func(d *stateData) { d.Baseline, d.SyncedAt = start, start })
-		return nil
+		return errs[0]
 	}
 	baseline, since := r.state.sync()
 	since = since.Add(-catchUpOverlap)
@@ -68,35 +75,59 @@ func (r *Relay) catchUp(ctx context.Context) error {
 	if since.Before(baseline) {
 		since = baseline
 	}
+	missed, complete, err := r.missedSince(ctx, since)
+	errs = append(errs, err)
+	if len(missed) > 0 {
+		r.log.Info("Found Garmin messages that did not come in live", "count", len(missed), "since", since.Format(time.RFC3339))
+	}
+	// Handled here and not queued: a message counts as looked for only once it
+	// is forwarded or saved in the outbox.
+	for _, m := range missed {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !r.handleGarminMessage(ctx, m) {
+			complete = false
+			errs = append(errs, fmt.Errorf("message %s could not be handled yet", m.MessageID))
+		}
+	}
+	if complete && ctx.Err() == nil {
+		r.state.update(func(d *stateData) { d.SyncedAt = start })
+	}
+	return errors.Join(errs...)
+}
+
+// missedSince returns the messages since a time that the relay has not dealt
+// with, oldest first. complete is false when some could not be read now.
+func (r *Relay) missedSince(ctx context.Context, since time.Time) (missed []gm.MessageModel, complete bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
 	const limit = 100
 	convs, err := r.garmin.GetConversations(ctx, gm.WithLimit(limit), gm.WithAfterDate(since.UTC()))
 	if err != nil {
-		return fmt.Errorf("listing conversations: %w", err)
+		return nil, false, fmt.Errorf("listing conversations: %w", err)
 	}
 	if len(convs.Conversations) >= limit {
 		r.log.Warn("Many Garmin conversations changed; the oldest missed messages may not be found", "limit", limit)
 	}
-	var missed []gm.MessageModel
+	complete = true
+	var errs []error
 	for _, c := range convs.Conversations {
 		msgs, err := r.messagesSince(ctx, c.ConversationID, since)
-		if err != nil {
-			return fmt.Errorf("reading conversation %s: %w", c.ConversationID, err)
-		}
 		missed = append(missed, msgs...)
+		if err == nil {
+			continue
+		}
+		err = fmt.Errorf("reading conversation %s: %w", c.ConversationID, err)
+		if retryable(err) {
+			complete = false
+			errs = append(errs, err)
+		} else { // the same answer every time: do not wait for it
+			r.log.Warn("Could not look for missed messages in a Garmin conversation", "error", err)
+		}
 	}
 	slices.SortStableFunc(missed, func(a, b gm.MessageModel) int { return messageTime(a).Compare(messageTime(b)) })
-	if len(missed) > 0 {
-		r.log.Info("Found Garmin messages that did not come in live", "count", len(missed), "since", since.Format(time.RFC3339))
-	}
-	for _, m := range missed {
-		select {
-		case r.garminQ <- m:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	r.state.update(func(d *stateData) { d.SyncedAt = start })
-	return nil
+	return missed, complete, errors.Join(errs...)
 }
 
 // messagesSince returns a conversation's messages from others since a time
@@ -107,7 +138,7 @@ func (r *Relay) messagesSince(ctx context.Context, conv uuid.UUID, since time.Ti
 	for range catchUpPages {
 		detail, err := r.garmin.GetConversationDetail(ctx, conv, opts...)
 		if err != nil {
-			return nil, err
+			return out, err
 		}
 		var oldest time.Time
 		var oldestID uuid.UUID
@@ -187,6 +218,8 @@ func shortTime(t time.Time) string {
 // ---------------------------------------------------------------------------
 
 func (r *Relay) catchUpStatuses(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
 	since := r.state.oldestUndelivered()
 	if since.IsZero() {
 		return nil
@@ -245,34 +278,51 @@ func (r *Relay) onGarminStatus(ctx context.Context, id uuid.UUID, user string, s
 	if r.own[normalizeGarminAddr(user)] {
 		return // the relay's own copy
 	}
-	if o, news := r.state.setStatus(id, st); news {
-		r.showStatus(ctx, o, st)
+	r.applyStatus(ctx, id, st)
+}
+
+func (r *Relay) applyStatus(ctx context.Context, id uuid.UUID, st gm.MessageStatus) {
+	if o, news := r.state.setStatus(id, st); news && !r.showStatus(ctx, o, st) {
+		r.state.notShown(id, o.Status, st)
+	}
+}
+
+// showPending shows the statuses that could not be shown while WhatsApp was down.
+func (r *Relay) showPending(ctx context.Context) {
+	for id, st := range r.state.pending() {
+		r.applyStatus(ctx, id, st)
 	}
 }
 
 // showStatus tells the chat about the new status of o, whose Status is still
-// the previous one.
-func (r *Relay) showStatus(ctx context.Context, o Outgoing, st gm.MessageStatus) {
-	emoji := ""
+// the previous one. It reports false when WhatsApp could not be reached.
+func (r *Relay) showStatus(ctx context.Context, o Outgoing, st gm.MessageStatus) bool {
+	emoji := "✅"
+	var err error
 	switch st {
-	case gm.MessageStatusDelivered, gm.MessageStatusRead:
-		status := HistoryDelivered
-		if st == gm.MessageStatusRead {
-			status = HistoryRead
-		}
-		r.history.SetStatus(o.HistoryID, status, nil)
-		if o.Status == "" {
-			emoji = "✅"
+	case gm.MessageStatusDelivered:
+		r.history.SetStatus(o.HistoryID, HistoryDelivered, nil)
+	case gm.MessageStatusRead:
+		r.history.SetStatus(o.HistoryID, HistoryRead, nil)
+		if o.Status == gm.MessageStatusDelivered {
+			return true
 		}
 	default:
-		r.history.SetStatus(o.HistoryID, HistoryFailed, fmt.Errorf("Garmin reports it as %s", strings.ToLower(string(st))))
+		r.history.SetStatus(o.HistoryID, HistoryFailed, fmt.Errorf("reported by Garmin as %s", strings.ToLower(string(st))))
 		emoji = "❌"
-		r.notify(ctx, o.Chat, "Garmin could not deliver “"+o.Text+"”.")
+		err = r.notify(ctx, o.Chat, "Garmin could not deliver “"+o.Text+"”.")
 	}
-	if emoji == "" || !r.cfg.Forwarding.DeliveryStatus || o.WAID == "" {
-		return
+	if retryable(err) {
+		return false
 	}
-	if err := r.wa.React(ctx, o.Chat, o.WAID, emoji); err != nil {
+	if !r.cfg.Forwarding.DeliveryStatus || o.WAID == "" {
+		return true
+	}
+	c, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err = r.wa.React(c, o.Chat, o.WAID, emoji); err != nil {
 		r.log.Warn("Could not show the delivery status in WhatsApp", "chat", o.Chat, "error", err)
 	}
+	// The notice went out already: do not repeat it for the reaction.
+	return emoji == "❌" || !retryable(err)
 }

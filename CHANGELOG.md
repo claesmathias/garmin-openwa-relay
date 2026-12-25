@@ -24,6 +24,8 @@ All notable changes to this project. Versions follow [semantic versioning](https
   (`forwarding.commands`). A message of only a slash and a word no longer goes to Garmin.
 - Admin page: a *Messages* tab with the recent messages and their status. The messages are
   stored for `history.days` (7) days, text and positions included; set 0 to keep none.
+- Admin page: the traffic counters and the logs survive a restart, like the messages. The
+  latest 300 log records are in `recent_logs.jsonl` in the session directory.
 - Alerts by ntfy, webhook and email besides WhatsApp, with a *Send test alert* button. New
   alerts: WhatsApp disconnected, a Garmin message given up on, the relay not able to run.
 
@@ -31,7 +33,11 @@ All notable changes to this project. Versions follow [semantic versioning](https
 
 - Lost Garmin connections are noticed: only the first connection was reported, so an outage
   did not show on the admin page or `/healthz` and sent no alert. When reconnecting failed for
-  15 minutes the relay stayed up without relaying anything; now it starts over.
+  15 minutes the relay stayed up without relaying anything; now it keeps trying.
+- While Garmin can't be reached the relay starts and runs all the same, so that messages from
+  WhatsApp are taken and kept.
+- A photo or voice note whose upload to Garmin fails is tried again, and no longer reported as
+  sent when Garmin gives no address to upload it to.
 - Docker image: `plan` and `plan-login` work as `docker compose run --rm relay plan`, like the
   other commands.
 

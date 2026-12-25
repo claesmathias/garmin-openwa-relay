@@ -249,6 +249,36 @@ func TestUploadMedia(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestSendMediaMessageNeedsTheUpload(t *testing.T) {
+	uploads, withURL := 0, true
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/upload" {
+			uploads++
+			if uploads == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		res := SendMessageV2Response{MessageID: uuid.New()}
+		if withURL {
+			res.SignedUploadUrl = &SignedUploadUrl{UploadUrl: srv.URL + "/upload"}
+		}
+		_ = json.NewEncoder(w).Encode(res)
+	}))
+	defer srv.Close()
+	api := NewHermesAPI(newTestAuth(srv.URL))
+	_, err := api.SendMediaMessage(context.Background(), []string{"+1"}, "x", []byte("data"), MediaTypeImageAvif)
+	require.NoError(t, err)
+	assert.Equal(t, 2, uploads, "a failed upload is tried again")
+	withURL = false
+	_, err = api.SendMediaMessage(context.Background(), []string{"+1"}, "x", []byte("data"), MediaTypeImageAvif)
+	assert.ErrorIs(t, err, ErrNoUploadURL)
+}
+
 // ---------------------------------------------------------------------------
 // MarkAsRead / MarkAsDelivered
 // ---------------------------------------------------------------------------

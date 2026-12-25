@@ -29,6 +29,8 @@ type Outgoing struct {
 	HistoryID string           `json:"history_id,omitempty"`
 	SentAt    time.Time        `json:"sent_at"`
 	Status    gm.MessageStatus `json:"status,omitempty"`
+	// Pending is a status the chat could not be told about yet.
+	Pending gm.MessageStatus `json:"pending,omitempty"`
 }
 
 // Position is the last position posted in a chat for one Garmin sender.
@@ -63,6 +65,7 @@ type stateData struct {
 	Positions   map[string]map[string]Position `json:"positions,omitempty"` // chat -> Garmin sender
 	LastContact map[string]time.Time           `json:"last_contact,omitempty"`
 	Alerts      map[AlertType]time.Time        `json:"alerts,omitempty"`
+	Traffic     TrafficStats                   `json:"traffic"`
 	// FailingSince is when the relay began failing to start, if it does.
 	FailingSince time.Time `json:"failing_since,omitzero"`
 }
@@ -80,7 +83,7 @@ func OpenState(dir, account string, log *slog.Logger) *State {
 	}
 	if err != nil || !SamePhone(s.d.Account, account) || s.d.Baseline.IsZero() {
 		now := time.Now()
-		s.d = stateData{Account: account, Baseline: now, SyncedAt: now, Alerts: s.d.Alerts, FailingSince: s.d.FailingSince}
+		s.d = stateData{Account: account, Baseline: now, SyncedAt: now, Traffic: TrafficStats{Since: now}, Alerts: s.d.Alerts, FailingSince: s.d.FailingSince}
 	}
 	mk(&s.d.Seen)
 	mk(&s.d.Outgoing)
@@ -187,14 +190,16 @@ func (s *State) track(id uuid.UUID, o Outgoing) (early gm.MessageStatus) {
 	return early
 }
 
-// statusRank orders statuses: a message only moves on to a higher one.
+// statusRank orders statuses: a message only moves on to a higher one. Several
+// devices report on one message: once one has it, another that does not no
+// longer matters, whichever reports first.
 func statusRank(st gm.MessageStatus) int {
 	switch st {
-	case gm.MessageStatusDelivered:
-		return 1
-	case gm.MessageStatusRead:
-		return 2
 	case gm.MessageStatusUndeliverable, gm.MessageStatusExpired:
+		return 1
+	case gm.MessageStatusDelivered:
+		return 2
+	case gm.MessageStatusRead:
 		return 3
 	}
 	return 0
@@ -218,9 +223,7 @@ func (s *State) setStatus(id uuid.UUID, st gm.MessageStatus) (before Outgoing, n
 		}
 		return Outgoing{}, false
 	}
-	// Several devices report on one message: once one has it, another that
-	// does not no longer matters.
-	if statusRank(st) <= statusRank(o.Status) || o.Status != "" && statusRank(st) == 3 {
+	if statusRank(st) <= statusRank(o.Status) {
 		return o, false
 	}
 	before = o
@@ -228,6 +231,32 @@ func (s *State) setStatus(id uuid.UUID, st gm.MessageStatus) (before Outgoing, n
 	s.d.Outgoing[id] = o
 	s.saveLocked()
 	return before, true
+}
+
+// notShown takes back a status the chat could not be told about; pending
+// returns it again.
+func (s *State) notShown(id uuid.UUID, before, st gm.MessageStatus) {
+	s.update(func(d *stateData) {
+		if o, ok := d.Outgoing[id]; ok && o.Status == st {
+			o.Status, o.Pending = before, st
+			d.Outgoing[id] = o
+		}
+	})
+}
+
+// pending returns the statuses still to be shown, and forgets them.
+func (s *State) pending() map[uuid.UUID]gm.MessageStatus {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[uuid.UUID]gm.MessageStatus{}
+	for id, o := range s.d.Outgoing {
+		if o.Pending != "" {
+			out[id] = o.Pending
+			o.Pending = ""
+			s.d.Outgoing[id] = o
+		}
+	}
+	return out
 }
 
 // oldestUndelivered is when the oldest followed message without a final

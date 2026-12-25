@@ -64,12 +64,15 @@ held back too, so a typo costs no satellite message.
 - **WhatsApp or OpenWA:** Garmin messages wait on disk and are tried again for up to
   `forwarding.retry_hours` (24). They go out as soon as WhatsApp is back.
 - **Garmin:** WhatsApp messages wait the same way, and the chat is told so.
+- **An attachment** that can't be fetched or posted does not hold up the text: that goes out
+  at once, and the attachment follows.
 - **The relay itself:** at every (re)connection, and every 15 minutes, it looks for Garmin
   messages that did not come in live, up to `forwarding.catch_up_hours` (24) back. Messages
   from before its first run are never forwarded.
 
 Messages that arrive more than 10 minutes after they were written say when that was, in the
-time zone of the container (`TZ`). If a connection breaks while a message is being handed
+time zone of the container (`TZ`). Messages that wait stay in order: a new one goes behind
+them, not past them. If a connection breaks while a message is being handed
 over, nobody can tell whether it arrived: the relay sends it again, so in rare cases one
 arrives twice.
 
@@ -120,11 +123,14 @@ Optional, off until `admin.listen` is set. Tabs:
   the ones that wait, failed or had no chat to go to. They are stored on disk, text and
   positions included; 0 keeps none.
 - **Config:** every setting as a form. Saving validates the config and keeps the file's
-  comments. Secrets are never shown; leave them blank to keep them.
+  comments. Secrets are never shown; leave them blank to keep them, or tick *Remove*.
   *Backup and restore* is at the bottom (see [Backup and restore](#backup-and-restore)).
 - **Garmin login:** the relay's SMS login.
 - **Plan:** the inReach service plan of the plan account, with its own SMS login.
 - **Logs:** the latest 300 records.
+
+Messages, traffic counters and the latest 300 log records are kept in `garmin.session_dir`, so
+they are still there after a restart or an upgrade.
 
 Use a password (HTTP basic auth, any user name), [OpenID Connect](#sign-in-with-openid-connect),
 or behind a proxy that authenticates turn auth off and list your host names:

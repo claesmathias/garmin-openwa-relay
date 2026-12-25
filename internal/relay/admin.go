@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -755,7 +756,17 @@ func (a *Admin) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "%v", err)
 		return
 	}
+	// A blank secret is kept, unless the page asks to remove it.
+	var clear []func(*Config) *string
+	for _, f := range secretFields {
+		if slices.Contains(r.URL.Query()["clear_secret"], f.name) && *f.ptr(&next) == "" {
+			clear = append(clear, f.ptr)
+		}
+	}
 	fillSecrets(&next, &current)
+	for _, ptr := range clear {
+		*ptr(&next) = ""
+	}
 
 	// Store phone numbers compact: "+32 474 29 48 11" is written as "+32474294811".
 	next.Garmin.Phone = NormalizePhone(next.Garmin.Phone)

@@ -54,7 +54,7 @@
 
     <article class="card">
       <div class="card-head">
-        <h2>Traffic since the relay started</h2>
+        <h2>Traffic <span id="traffic-since"></span></h2>
         <button type="button" class="btn small" id="clear-fails" hidden>Clear failed</button>
       </div>
       <div class="grid traffic" id="traffic"></div>
@@ -208,7 +208,7 @@
           </select>
         </label>
       </div>
-      <p class="hint">The latest 300 records at info level or above, newest first. Debug output only goes to the process log.</p>
+      <p class="hint">The latest 300 records at info level or above, newest first, also from before a restart. Debug output only goes to the process log.</p>
       <ul class="loglist full" id="logs"></ul>
     </article>
   </section>

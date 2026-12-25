@@ -29,7 +29,8 @@ const (
 	AlertSignalRDisconnect AlertType = "signalr_disconnect"
 	AlertWhatsAppDown      AlertType = "whatsapp_down"
 	AlertGivenUp           AlertType = "delivery_failed"
-	AlertNotRunning        AlertType = "relay_not_running"
+	AlertNotRunning        AlertType = "relay_not_running"  // someone has to act
+	AlertNotStarting       AlertType = "relay_not_starting" // may pass on its own
 )
 
 // failingAlertAfter is how long the relay may fail to start on errors that
@@ -77,10 +78,11 @@ func NewAlerter(cfg AlertsConfig, wa *OpenWA, state *State, log *slog.Logger) *A
 }
 
 // Send sends an alert unless one of the same type was sent within the
-// cooldown. If no channel takes it, it does not count as sent.
-func (a *Alerter) Send(t AlertType, text string) {
+// cooldown. It reports false when nothing was sent, so that a caller whose
+// problem lasts can try again later.
+func (a *Alerter) Send(t AlertType, text string) (done bool) {
 	if a == nil {
-		return
+		return true
 	}
 	channels := a.channels
 	if t == AlertWhatsAppDown {
@@ -93,11 +95,11 @@ func (a *Alerter) Send(t AlertType, text string) {
 		}
 	}
 	if len(channels) == 0 {
-		return
+		return true
 	}
 	if !a.state.alertDue(t, a.cooldown) {
-		a.log.Debug("Alert suppressed (cooldown)", "type", t)
-		return
+		a.log.Debug("Alert held back (cooldown)", "type", t)
+		return false
 	}
 	sent := false
 	for name, err := range a.deliver(channels, t, "⚠️ garmin-openwa-relay: "+text) {
@@ -111,6 +113,27 @@ func (a *Alerter) Send(t AlertType, text string) {
 	if !sent {
 		a.state.alertFailed(t)
 	}
+	return sent
+}
+
+// ReportFailure sends an alert that the relay did not start, or stopped, with
+// err: at once when someone has to act, else once it has lasted a while. It
+// reports false when the alert is due but could not go out yet. No relay may be
+// running: it opens the relay's state.
+func ReportFailure(cfg *Config, err error, log *slog.Logger) (done bool) {
+	state := OpenState(sessionDirOf(cfg), cfg.Garmin.Phone, log)
+	return reportFailure(NewAlerter(cfg.Alerts, NewOpenWA(cfg.OpenWA, log), state, log), state, err)
+}
+
+func reportFailure(a *Alerter, state *State, err error) (done bool) {
+	since := state.failing()
+	if !Transient(err) {
+		return a.Send(AlertNotRunning, "The relay is not running: "+err.Error())
+	}
+	if d := time.Since(since); d >= failingAlertAfter {
+		return a.Send(AlertNotStarting, "The relay has not been able to start for "+roughDuration(d)+": "+err.Error())
+	}
+	return true
 }
 
 // deliver sends text over channels at the same time, and returns the outcome
@@ -283,9 +306,12 @@ func (r *Relay) watchWhatsApp(ctx context.Context) {
 	if r.cfg.Forwarding.RetryHours <= 0 {
 		then = "Garmin messages are lost until it is back."
 	}
-	w := waWatch{alert: func(d time.Duration, why string) {
-		r.alerter.Send(AlertWhatsAppDown, "WhatsApp has not been connected for "+roughDuration(d)+" ("+why+"). "+then)
-	}, back: func() { r.outbox.Kick(ToWhatsApp) }}
+	w := waWatch{alert: func(d time.Duration, why string) bool {
+		return r.alerter.Send(AlertWhatsAppDown, "WhatsApp has not been connected for "+roughDuration(d)+" ("+why+"). "+then)
+	}, back: func() {
+		r.outbox.Kick(ToWhatsApp)
+		r.showPending(ctx)
+	}}
 	tick := time.NewTicker(waCheckInterval)
 	defer tick.Stop()
 	for {
@@ -311,7 +337,7 @@ func (r *Relay) watchWhatsApp(ctx context.Context) {
 
 // waWatch turns checks of the WhatsApp connection into events.
 type waWatch struct {
-	alert func(downFor time.Duration, why string)
+	alert func(downFor time.Duration, why string) (done bool)
 	back  func()
 
 	up      bool
@@ -333,8 +359,7 @@ func (w *waWatch) checked(ready bool, detail string, now time.Time) (back bool) 
 		w.up, w.since = false, now
 	}
 	if d := now.Sub(w.since); d >= waDownAlert && !w.alerted {
-		w.alerted = true
-		w.alert(d, detail)
+		w.alerted = w.alert(d, detail) // else at the next check
 	}
 	return false
 }

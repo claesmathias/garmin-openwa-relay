@@ -253,6 +253,7 @@ function renderStatus(st) {
     h("span", { class: "value" }, t ? n : "—"),
     h("span", { class: "meta" }, t ? "Last: " + ago(last) : "Relay not running"),
     t && fails ? h("span", { class: "meta bad" }, `${fails} failed`) : null);
+  $("#traffic-since").textContent = t ? "since " + fmtTime(t.since) : "";
   $("#traffic").replaceChildren(
     stat("Garmin → WhatsApp", t && t.garmin_to_whatsapp, t && t.garmin_to_whatsapp_failed, t && t.last_garmin_to_whatsapp),
     stat("WhatsApp → Garmin", t && t.whatsapp_to_garmin, t && t.whatsapp_to_garmin_failed, t && t.last_whatsapp_to_garmin));
@@ -518,7 +519,7 @@ const SECTIONS = [
     { key: "listen", label: "Listen address", help: "e.g. :8090" },
     { key: "path", label: "Path" },
     { key: "url", label: "URL OpenWA posts to", help: "e.g. http://relay:8090/webhooks/openwa" },
-    { key: "secret", label: "Signing secret", kind: "secret", help: "16+ characters." },
+    { key: "secret", label: "Signing secret", kind: "secret", required: true, help: "16+ characters." },
     { key: "register", label: "Register the webhook in OpenWA at start", kind: "bool" },
   ], lists: [headerList(
     "Sent by OpenWA with each delivery to the relay, e.g. when the relay is behind a proxy that wants a token. Set when the relay registers the webhook. Values are never shown: leave one blank to keep it.",
@@ -618,6 +619,13 @@ function fieldInput(sectionKey, f, value) {
   } else if (f.kind === "secret") {
     const set = secretsSet[name];
     input = h("input", { type: "password", name, autocomplete: "new-password", placeholder: set ? "•••••••• (unchanged)" : "not set" });
+    if (set && !f.required) {
+      const remove = h("input", { type: "checkbox", "data-clear": name });
+      remove.addEventListener("change", () => { input.disabled = remove.checked; if (remove.checked) input.value = ""; });
+      return h("div", { class: "field" },
+        h("label", {}, f.label, input, f.help ? h("span", { class: "help" }, f.help) : null),
+        h("label", { class: "check small" }, remove, "Remove the stored one"));
+    }
   } else if (f.kind === "csv") {
     return h("div", { class: "field" }, h("span", { class: "flabel" }, f.label), chipInput(name, value, f.placeholder, f.keepCase), f.help ? h("span", { class: "help" }, f.help) : null);
   } else if (f.kind === "phone") {
@@ -850,7 +858,8 @@ $("#config-form").addEventListener("submit", async (e) => {
   btn.disabled = true;
   configMsg("Saving…");
   try {
-    const res = await api("PUT", "/api/config", collectConfig());
+    const clear = [...document.querySelectorAll("[data-clear]:checked")].map((el) => "clear_secret=" + encodeURIComponent(el.dataset.clear));
+    const res = await api("PUT", "/api/config" + (clear.length ? "?" + clear.join("&") : ""), collectConfig());
     const msg = savedMsg("Saved.", res);
     await loadConfig();
     configMsg(msg, res && res.login_needed ? "warn" : "ok");

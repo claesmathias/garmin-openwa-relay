@@ -55,17 +55,41 @@ type History struct {
 	entries []HistoryEntry // oldest first
 }
 
+// histories are the open ones by path: the admin page and the relay must
+// share one, or each would write back what the other deleted.
+var histories = struct {
+	sync.Mutex
+	m map[string]*History
+}{m: map[string]*History{}}
+
 // OpenHistory reads the history in dir. With days 0 it returns nil and
 // deletes what an earlier setting kept.
 func OpenHistory(dir string, days int, log *slog.Logger) *History {
 	path := filepath.Join(dir, "history.json")
+	key, err := filepath.Abs(path)
+	if err != nil {
+		key = path
+	}
+	histories.Lock()
+	defer histories.Unlock()
+	open := histories.m[key]
 	if days <= 0 {
+		open.Clear()
+		delete(histories.m, key)
 		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			log.Warn("Could not delete the message history", "path", path, "error", err)
 		}
 		return nil
 	}
-	h := &History{path: path, keep: time.Duration(days) * 24 * time.Hour, log: log}
+	keep := time.Duration(days) * 24 * time.Hour
+	if open != nil {
+		open.mu.Lock()
+		defer open.mu.Unlock()
+		open.keep = keep
+		return open
+	}
+	h := &History{path: path, keep: keep, log: log}
+	histories.m[key] = h
 	data, err := os.ReadFile(path)
 	if err == nil {
 		err = json.Unmarshal(data, &h.entries)
@@ -149,15 +173,12 @@ func (h *History) Clear() {
 	h.saveLocked()
 }
 
-// history returns the running relay's history, or the saved one.
+// history returns the history the relay keeps, running or not.
 func (a *Admin) history(w http.ResponseWriter) (h *History, days int, ok bool) {
-	cfg, rl, err := a.activeConfig()
+	cfg, _, err := a.activeConfig()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "%v", err)
 		return nil, 0, false
-	}
-	if rl != nil && rl.history != nil {
-		return rl.history, cfg.History.Days, true
 	}
 	if cfg.History.Days <= 0 {
 		return nil, 0, true

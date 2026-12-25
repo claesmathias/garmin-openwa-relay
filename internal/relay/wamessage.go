@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"strings"
+	"time"
 )
 
 // WAMessage is the part of OpenWA's message object (the data of a
@@ -109,6 +110,18 @@ func (m *WAMessage) Text() string {
 		}
 	}
 	return strings.TrimSpace(m.Body)
+}
+
+// Summary names the message in a notice: the start of its text, or its type.
+func (m *WAMessage) Summary() string { return firstNonEmpty(snippet(m.Text(), 60), m.Type) }
+
+// SentTime is when the message was written, or zero when that is not known.
+func (m *WAMessage) SentTime() time.Time {
+	at := time.Unix(m.Timestamp, 0)
+	if m.Timestamp <= 0 || at.After(time.Now().Add(24*time.Hour)) {
+		return time.Time{}
+	}
+	return at
 }
 
 // InlineMedia returns the decoded inline media, or ok=false when it is not
