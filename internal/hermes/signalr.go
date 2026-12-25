@@ -3,12 +3,14 @@ package garminmessenger
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -45,10 +47,23 @@ type HermesSignalR struct {
 	onError    func(error)
 	onRaw      func(method string, raw json.RawMessage)
 
+	// attempts counts connection attempts, to notice a reconnect that is over
+	// before the state was looked at.
+	attempts atomic.Int64
+
 	mu      sync.Mutex
 	stopped bool
+	open    bool // onOpen was called, and onClose not since
 	cancel  context.CancelFunc
 }
+
+// ErrConnectionLost is returned by Start when the SignalR library gave up
+// reconnecting. Starting again with a new client may work.
+var ErrConnectionLost = errors.New("the SignalR connection was lost and could not be restored")
+
+// stateCheckInterval is how often Start looks whether the connection changed.
+// A variable for tests.
+var stateCheckInterval = time.Second
 
 // NewHermesSignalR creates a new SignalR client.
 func NewHermesSignalR(auth *HermesAuth, opts ...HermesSignalROption) *HermesSignalR {
@@ -90,8 +105,9 @@ func (sr *HermesSignalR) OnError(handler func(error))           { sr.onError = h
 func (sr *HermesSignalR) OnRaw(handler func(method string, raw json.RawMessage)) { sr.onRaw = handler }
 
 // Start builds and starts the SignalR connection. It blocks until ctx is
-// cancelled or the connection is permanently lost, ensuring the caller stays
-// alive for the lifetime of the connection.
+// cancelled (nil) or the connection is permanently lost (ErrConnectionLost).
+// Meanwhile the SignalR library reconnects on its own; every loss and every
+// new connection is reported to OnClose and OnOpen.
 func (sr *HermesSignalR) Start(ctx context.Context) error {
 	sr.mu.Lock()
 	sr.stopped = false
@@ -132,20 +148,60 @@ func (sr *HermesSignalR) Start(ctx context.Context) error {
 	}
 
 	sr.logger.Debug("SignalR connected")
-	if sr.onOpen != nil {
-		sr.onOpen()
-	}
+	attempt := sr.attempts.Load()
+	sr.setOpen(true)
 
-	// Block until the context is cancelled. The SignalR library handles
-	// reconnection internally; we just need to keep the caller alive.
-	<-ctx.Done()
-	return nil
+	// The state is polled: the library's ObserveStateChanged holds the
+	// client's lock while it waits for the observer.
+	tick := time.NewTicker(stateCheckInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-tick.C:
+		}
+		state, n := client.State(), sr.attempts.Load()
+		if state != signalr.ClientConnected || n != attempt {
+			sr.setOpen(false)
+		}
+		switch state {
+		case signalr.ClientConnected:
+			attempt = n
+			sr.setOpen(true)
+		case signalr.ClientClosed:
+			if ctx.Err() != nil {
+				return nil
+			}
+			cancel()
+			return fmt.Errorf("%w: %v", ErrConnectionLost, client.Err())
+		}
+	}
+}
+
+// setOpen records whether the connection is up and calls the handler when
+// that changed.
+func (sr *HermesSignalR) setOpen(open bool) {
+	sr.mu.Lock()
+	if sr.open == open {
+		sr.mu.Unlock()
+		return
+	}
+	sr.open = open
+	sr.mu.Unlock()
+	switch {
+	case open && sr.onOpen != nil:
+		sr.onOpen()
+	case !open && sr.onClose != nil:
+		sr.onClose()
+	}
 }
 
 // connect performs SignalR negotiate and creates a WebSocket connection.
 // This mirrors the Python signalrcore approach: negotiate to get connectionId,
 // then open a WebSocket directly (ignoring the server's availableTransports list).
 func (sr *HermesSignalR) connect(ctx context.Context, hubURL string) (signalr.Connection, error) {
+	sr.attempts.Add(1)
 	sr.logger.Log(context.TODO(), LevelTrace, "SignalR connector: requesting access token")
 	token, err := sr.auth.AccessTokenFactory(ctx)
 	if err != nil {
@@ -242,9 +298,7 @@ func (sr *HermesSignalR) Stop() {
 	}
 
 	sr.logger.Debug("SignalR disconnected")
-	if sr.onClose != nil {
-		sr.onClose()
-	}
+	sr.setOpen(false)
 }
 
 // Client-to-server invocations
