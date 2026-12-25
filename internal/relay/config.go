@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/mail"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -23,6 +25,7 @@ type Config struct {
 	Routes     []Route          `yaml:"routes"`
 	Fallback   FallbackConfig   `yaml:"fallback"`
 	Forwarding ForwardingConfig `yaml:"forwarding"`
+	History    HistoryConfig    `yaml:"history"`
 	Alerts     AlertsConfig     `yaml:"alerts"`
 	Log        LogConfig        `yaml:"log"`
 	Admin      AdminConfig      `yaml:"admin"`
@@ -197,6 +200,25 @@ type ForwardingConfig struct {
 	// MarkSatellite starts Garmin messages that were sent over satellite (not
 	// over the internet) with 🛰️. Defaults to true.
 	MarkSatellite bool `yaml:"mark_satellite"`
+	// CatchUpHours is how far back Garmin messages that came in while the
+	// relay was not connected are still forwarded. 0 turns it off. Defaults to 24.
+	CatchUpHours int `yaml:"catch_up_hours"`
+	// RetryHours is how long a delivery that failed because the other side
+	// was unreachable is tried again. 0 turns it off. Defaults to 24.
+	RetryHours int `yaml:"retry_hours"`
+	// DeliveryStatus puts a ✅ on a WhatsApp message once Garmin reports that
+	// the inReach user has it. Defaults to true.
+	DeliveryStatus bool `yaml:"delivery_status"`
+	// Commands answers /last, /status and /help in the configured chats
+	// instead of sending them to Garmin. Defaults to true.
+	Commands bool `yaml:"commands"`
+}
+
+// HistoryConfig controls the message history on the admin page.
+type HistoryConfig struct {
+	// Days is how long relayed messages are kept, text and positions included,
+	// in history.json in garmin.session_dir. 0 keeps none. Defaults to 7.
+	Days int `yaml:"days"`
 }
 
 // LogConfig controls logging output.
@@ -207,13 +229,91 @@ type LogConfig struct {
 	Pretty bool `yaml:"pretty"`
 }
 
-// AlertsConfig controls WhatsApp notifications for operational issues.
+// AlertsConfig controls notifications for operational issues. They go to every
+// channel that is set.
 type AlertsConfig struct {
-	// WhatsApp is the chat ID that receives alerts. Empty disables alerts.
+	// WhatsApp is the chat ID that receives alerts. Empty turns this channel off.
 	WhatsApp string `yaml:"whatsapp"`
 	// CooldownMinutes is the minimum time between repeated alerts of the same type.
 	CooldownMinutes int `yaml:"cooldown_minutes"`
+	// Ntfy sends alerts as push notifications.
+	Ntfy NtfyConfig `yaml:"ntfy"`
+	// Webhook posts alerts as JSON.
+	Webhook AlertWebhookConfig `yaml:"webhook"`
+	// Email sends alerts by email.
+	Email EmailConfig `yaml:"email"`
 }
+
+// NtfyConfig is a topic on ntfy.sh or another ntfy server.
+type NtfyConfig struct {
+	// URL is the topic's address, e.g. "https://ntfy.sh/my-secret-topic".
+	URL string `yaml:"url"`
+	// Token is an access token, for a protected topic.
+	Token string `yaml:"token"`
+}
+
+// AlertWebhookConfig is an address that gets {"type", "message", "time"}.
+type AlertWebhookConfig struct {
+	URL string `yaml:"url"`
+	// Headers are extra HTTP headers, e.g. for a token.
+	Headers []Header `yaml:"headers"`
+}
+
+// EmailConfig is an SMTP server and who to write to.
+type EmailConfig struct {
+	// Host is the SMTP server. Empty turns email off.
+	Host string `yaml:"host"`
+	// Port is 465 for TLS from the start; on others STARTTLS is used when the
+	// server offers it. Defaults to 587.
+	Port int `yaml:"port"`
+	// Username and Password log in to the server; empty = no login.
+	Username string `yaml:"username"`
+	Password string `yaml:"password"`
+	// From is the sender address. Defaults to Username.
+	From string `yaml:"from"`
+	// To lists who gets the alerts.
+	To []string `yaml:"to"`
+}
+
+// check validates the alert channels.
+func (a AlertsConfig) check() error {
+	for _, u := range []struct{ field, url string }{{"alerts.ntfy.url", a.Ntfy.URL}, {"alerts.webhook.url", a.Webhook.URL}} {
+		if u.url == "" {
+			continue
+		}
+		p, err := url.Parse(u.url)
+		if err != nil || (p.Scheme != "http" && p.Scheme != "https") || p.Host == "" {
+			return fmt.Errorf("%s is not an http(s) address", u.field)
+		}
+		if u.field == "alerts.ntfy.url" && strings.Trim(p.Path, "/") == "" {
+			return fmt.Errorf("alerts.ntfy.url needs the topic, e.g. https://ntfy.sh/my-topic")
+		}
+	}
+	if err := validateHeaders("alerts.webhook.headers", a.Webhook.Headers, requestReserved); err != nil {
+		return err
+	}
+	e := a.Email
+	if e.Host == "" {
+		return nil
+	}
+	if e.Port < 1 || e.Port > 65535 {
+		return fmt.Errorf("alerts.email.port %d is not a port", e.Port)
+	}
+	if len(e.To) == 0 {
+		return fmt.Errorf("alerts.email.to needs at least one address")
+	}
+	if e.sender() == "" {
+		return fmt.Errorf("alerts.email.from is required")
+	}
+	for _, addr := range append([]string{e.sender()}, e.To...) {
+		if p, err := mail.ParseAddress(addr); err != nil || p.Address != addr {
+			return fmt.Errorf("alerts.email: %q is not an email address", addr)
+		}
+	}
+	return nil
+}
+
+func (e EmailConfig) sender() string { return firstNonEmpty(e.From, e.Username) }
 
 // AdminConfig enables the web admin page (status, config, Garmin login).
 type AdminConfig struct {
@@ -232,10 +332,14 @@ type AdminConfig struct {
 	// and to these; this guards against DNS rebinding. With a password, an
 	// empty list allows any host.
 	AllowedHosts []string `yaml:"allowed_hosts"`
+	// OIDC replaces the password with a sign-in at an OpenID Connect provider.
+	OIDC OIDCConfig `yaml:"oidc"`
 }
 
-// authenticated reports whether the page asks for a password.
-func (a AdminConfig) authenticated() bool { return !a.DisableAuth && a.Password != "" }
+// authenticated reports whether the page asks for a password or a sign-in.
+func (a AdminConfig) authenticated() bool {
+	return a.OIDC.enabled() || !a.DisableAuth && a.Password != ""
+}
 
 // Check validates the admin settings.
 func (a AdminConfig) Check() error {
@@ -250,6 +354,12 @@ func (a AdminConfig) Check() error {
 			return fmt.Errorf("admin.allowed_hosts: %q is not a host name (leave out the scheme and port)", h)
 		}
 	}
+	if a.OIDC.enabled() {
+		if a.DisableAuth {
+			return fmt.Errorf("admin.disable_auth and admin.oidc exclude each other: turn one off")
+		}
+		return a.OIDC.check()
+	}
 	if IsLoopbackListen(a.Listen) {
 		return nil
 	}
@@ -260,7 +370,7 @@ func (a AdminConfig) Check() error {
 		return nil
 	}
 	if len(a.Password) < 8 {
-		return fmt.Errorf("admin.password (8+ characters) is required when admin.listen is not a loopback address, unless admin.disable_auth is set")
+		return fmt.Errorf("admin.password (8+ characters) is required when admin.listen is not a loopback address, unless admin.oidc or admin.disable_auth is set")
 	}
 	return nil
 }
@@ -301,9 +411,20 @@ func DefaultConfig() Config {
 			ReplyWindowDays:  7,
 			PrefixSenderName: true,
 			MarkSatellite:    true,
+			CatchUpHours:     24,
+			RetryHours:       24,
+			DeliveryStatus:   true,
+			Commands:         true,
 		},
-		Alerts: AlertsConfig{CooldownMinutes: 30},
-		Log:    LogConfig{Level: "info"},
+		History: HistoryConfig{Days: 7},
+		Alerts: AlertsConfig{
+			CooldownMinutes: 30,
+			Webhook:         AlertWebhookConfig{Headers: []Header{}},
+			Email:           EmailConfig{Port: 587, To: []string{}},
+		},
+		Log: LogConfig{Level: "info"},
+		// Not nil, so that saving an empty list from the page adds nothing.
+		Admin: AdminConfig{OIDC: OIDCConfig{AllowedUsers: []string{}}},
 	}
 }
 
@@ -357,6 +478,10 @@ func (c *Config) normalize() {
 	}
 	c.Fallback.WhatsApp = strings.TrimSpace(c.Fallback.WhatsApp)
 	c.Alerts.WhatsApp = strings.TrimSpace(c.Alerts.WhatsApp)
+	c.Alerts.Ntfy.URL = strings.TrimSpace(c.Alerts.Ntfy.URL)
+	c.Alerts.Webhook.URL = strings.TrimSpace(c.Alerts.Webhook.URL)
+	trimHeaders(c.Alerts.Webhook.Headers)
+	c.Alerts.Email.Host = strings.TrimSpace(c.Alerts.Email.Host)
 	c.Admin.Listen = strings.TrimSpace(c.Admin.Listen)
 	hosts := c.Admin.AllowedHosts[:0:0]
 	for _, h := range c.Admin.AllowedHosts {
@@ -365,6 +490,7 @@ func (c *Config) normalize() {
 		}
 	}
 	c.Admin.AllowedHosts = hosts
+	c.Admin.OIDC.normalize()
 }
 
 // Validate checks that required config fields are present and consistent.
@@ -451,6 +577,21 @@ func (c *Config) Validate() error {
 	}
 	if id := c.Alerts.WhatsApp; id != "" && !chatIDRegexp.MatchString(id) {
 		return fmt.Errorf("alerts.whatsapp %q is not a chat ID", id)
+	}
+	for _, n := range []struct {
+		field      string
+		value, max int
+	}{
+		{"forwarding.catch_up_hours", c.Forwarding.CatchUpHours, 30 * 24},
+		{"forwarding.retry_hours", c.Forwarding.RetryHours, 30 * 24},
+		{"history.days", c.History.Days, 365},
+	} {
+		if n.value < 0 || n.value > n.max {
+			return fmt.Errorf("%s must be between 0 and %d", n.field, n.max)
+		}
+	}
+	if err := c.Alerts.check(); err != nil {
+		return err
 	}
 	return c.Admin.Check()
 }
@@ -627,16 +768,45 @@ forwarding:
   reply_window_days: 7
   # Prefix group-chat messages sent to Garmin with the WhatsApp sender's name.
   prefix_sender_name: true
+  # Forward Garmin messages that came in while the relay was not connected, up
+  # to this many hours back. 0 = off.
+  catch_up_hours: 24
+  # Keep trying a delivery while WhatsApp or Garmin can't be reached. 0 = off.
+  retry_hours: 24
+  # React with a ✅ to a WhatsApp message once the inReach user has it.
+  delivery_status: true
+  # Answer /last (last known position), /status and /help in the chats above.
+  commands: true
+
+# Messages shown on the admin page. They are stored, text and positions included,
+# in history.json in garmin.session_dir. 0 = keep none.
+history:
+  days: 7
 
 log:
   # level: trace | debug | info | warn | error
   level: "info"
   pretty: true
 
-# Optional: WhatsApp alerts for operational issues (Garmin disconnected, session expired).
+# Optional: alerts when Garmin or WhatsApp stays disconnected, a message is given
+# up on or the relay can't run. They go to every channel set here; have one besides
+# WhatsApp, which can't tell you that WhatsApp is down.
 # alerts:
 #   whatsapp: "4791234567@c.us"
 #   cooldown_minutes: 30
+#   ntfy:
+#     # Anyone who knows the topic can read it: pick one that can't be guessed.
+#     url: "https://ntfy.sh/my-secret-topic"
+#     token: ""
+#   # Gets a JSON POST: {"type": "...", "message": "...", "time": "..."}
+#   webhook:
+#     url: "https://example.com/hook"
+#   email:
+#     host: "smtp.example.com"
+#     port: 587
+#     username: "me@example.com"
+#     password: "..."
+#     to: ["me@example.com"]
 
 # Optional: web admin page with connection status, config editor, Garmin login
 # and test messages. Off while listen is empty. In Docker use ":8091" and publish
@@ -649,4 +819,14 @@ log:
 #   # auth off and list the host names you open the page with.
 #   # disable_auth: true
 #   # allowed_hosts: ["relay.example.com"]
+#   # Sign in with an OpenID Connect provider (Authelia, Authentik, Keycloak, Google, ...)
+#   # instead of the password.
+#   # oidc:
+#   #   issuer: "https://auth.example.com"
+#   #   client_id: "garmin-openwa-relay"
+#   #   client_secret: "..."
+#   #   # The page's address + /oidc/callback, as registered at the provider.
+#   #   redirect_url: "https://relay.example.com/oidc/callback"
+#   #   # Verified email addresses or user IDs; "*" = everyone the provider lets in.
+#   #   allowed_users: ["you@example.com"]
 `

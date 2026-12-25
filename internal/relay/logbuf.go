@@ -1,9 +1,15 @@
 package relay
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -17,9 +23,13 @@ type LogEntry struct {
 	Attrs   string    `json:"attrs,omitempty"`
 }
 
-// LogBuffer keeps the most recent info-and-above log records in memory.
+// LogBuffer keeps the most recent info-and-above log records, in memory and,
+// after Persist, in a file.
 type LogBuffer struct {
 	mu      sync.Mutex
+	path    string
+	file    *os.File
+	lines   int // in the file
 	entries []LogEntry
 	next    int
 	full    bool
@@ -33,9 +43,79 @@ func NewLogBuffer(size int) *LogBuffer {
 	return &LogBuffer{entries: make([]LogEntry, size)}
 }
 
+// Persist loads the records an earlier run left in path, and keeps them there
+// from now on, one JSON object per line.
+func (b *LogBuffer) Persist(path string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	fresh := b.entriesLocked()
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	b.next, b.full = 0, false
+	for line := range bytes.Lines(data) {
+		var e LogEntry
+		if json.Unmarshal(line, &e) == nil && !e.Time.IsZero() { // else half a line of a crash
+			b.putLocked(e)
+		}
+	}
+	for _, e := range fresh {
+		b.putLocked(e)
+	}
+	b.path = path
+	return b.rewriteLocked()
+}
+
+// rewriteLocked writes the file anew with only the records in the buffer.
+func (b *LogBuffer) rewriteLocked() error {
+	if b.file != nil {
+		_ = b.file.Close()
+		b.file = nil
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	entries := b.entriesLocked()
+	for _, e := range entries {
+		if err := enc.Encode(e); err != nil {
+			return err
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(b.path), 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(b.path+".tmp", buf.Bytes(), 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(b.path+".tmp", b.path); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(b.path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	b.file, b.lines = f, len(entries)
+	return nil
+}
+
 func (b *LogBuffer) add(e LogEntry) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.putLocked(e)
+	if b.file == nil {
+		return
+	}
+	// Errors are not logged: that would end up here again.
+	if line, err := json.Marshal(e); err == nil {
+		_, _ = b.file.Write(append(line, '\n'))
+		b.lines++
+	}
+	if b.lines >= 3*len(b.entries) {
+		_ = b.rewriteLocked()
+	}
+}
+
+func (b *LogBuffer) putLocked(e LogEntry) {
 	b.entries[b.next] = e
 	b.next = (b.next + 1) % len(b.entries)
 	if b.next == 0 {
@@ -47,6 +127,10 @@ func (b *LogBuffer) add(e LogEntry) {
 func (b *LogBuffer) Entries() []LogEntry {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.entriesLocked()
+}
+
+func (b *LogBuffer) entriesLocked() []LogEntry {
 	if !b.full {
 		return append([]LogEntry(nil), b.entries[:b.next]...)
 	}

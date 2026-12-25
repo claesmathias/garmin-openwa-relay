@@ -51,6 +51,31 @@ ignored.
 Messages sent over satellite are marked 🛰️. A message that fails to reach Garmin gets a ⚠️
 notice in the chat.
 
+**Delivery status:** a WhatsApp message gets a ✅ reaction once Garmin reports that the
+inReach user has it, and a ❌ with a notice if Garmin gives up on it. Recipients Garmin gets
+no report from (SMS, email) never get one.
+
+**Commands** in a configured chat are answered by the relay and never sent to Garmin: `/last`
+(last known position), `/status` and `/help`. Any other message of only a slash and a word is
+held back too, so a typo costs no satellite message.
+
+### When something is down
+
+- **WhatsApp or OpenWA:** Garmin messages wait on disk and are tried again for up to
+  `forwarding.retry_hours` (24). They go out as soon as WhatsApp is back.
+- **Garmin:** WhatsApp messages wait the same way, and the chat is told so.
+- **An attachment** that can't be fetched or posted does not hold up the text: that goes out
+  at once, and the attachment follows.
+- **The relay itself:** at every (re)connection, and every 15 minutes, it looks for Garmin
+  messages that did not come in live, up to `forwarding.catch_up_hours` (24) back. Messages
+  from before its first run are never forwarded.
+
+Messages that arrive more than 10 minutes after they were written say when that was, in the
+time zone of the container (`TZ`). Messages that wait stay in order: a new one goes behind
+them, not past them. If a connection breaks while a message is being handed
+over, nobody can tell whether it arrived: the relay sends it again, so in rare cases one
+arrives twice.
+
 ## Setup with Docker Compose
 
 Download [docker-compose.example.yml](docker-compose.example.yml); it runs OpenWA and the
@@ -94,14 +119,21 @@ Optional, off until `admin.listen` is set. Tabs:
 - **Status:** both connections, traffic counters, configured chats with a *Send test*
   button, recent warnings. Buttons to stop, start and restart the relay, and to stop or
   start the OpenWA session (the page never logs it out).
+- **Messages:** the messages of the last `history.days` (7) days with their status, also
+  the ones that wait, failed or had no chat to go to. They are stored on disk, text and
+  positions included; 0 keeps none.
 - **Config:** every setting as a form. Saving validates the config and keeps the file's
-  comments. Secrets are never shown; leave them blank to keep them.
+  comments. Secrets are never shown; leave them blank to keep them, or tick *Remove*.
+  *Backup and restore* is at the bottom (see [Backup and restore](#backup-and-restore)).
 - **Garmin login:** the relay's SMS login.
 - **Plan:** the inReach service plan of the plan account, with its own SMS login.
 - **Logs:** the latest 300 records.
 
-Use a password (HTTP basic auth, any user name), or behind a proxy that authenticates turn
-it off and list your host names:
+Messages, traffic counters and the latest 300 log records are kept in `garmin.session_dir`, so
+they are still there after a restart or an upgrade.
+
+Use a password (HTTP basic auth, any user name), [OpenID Connect](#sign-in-with-openid-connect),
+or behind a proxy that authenticates turn auth off and list your host names:
 
 ```yaml
 admin:
@@ -113,6 +145,71 @@ admin:
 
 In Docker, publish it on loopback only (`127.0.0.1:8091:8091`). Changes to `admin` and `log`
 apply when the process restarts.
+
+### Sign in with OpenID Connect
+
+Signs you in through Authelia, Authentik, Keycloak, Google or another OpenID Connect provider
+instead of with the password. Register a client there (authorization code flow) with the
+redirect URL below and the scopes `openid email profile`, then:
+
+```yaml
+admin:
+  listen: ":8091"
+  oidc:
+    issuer: "https://auth.example.com"
+    client_id: "garmin-openwa-relay"
+    client_secret: "..."
+    redirect_url: "https://relay.example.com/oidc/callback"  # this page's address + /oidc/callback
+    allowed_users: ["you@example.com"]
+```
+
+`allowed_users` takes email addresses the provider reports as verified, and user IDs (the
+`sub` claim). If yours is refused, the page shows both, to copy from. `"*"` lets in everyone the
+provider lets use this client: never use it with a public provider such as Google.
+
+The password no longer counts once `issuer` is set. A sign-in lasts 12 hours, or until the
+process restarts. Locked out? Clear `issuer` in `config.yaml` and restart the container.
+
+## Alerts
+
+The relay can tell you when Garmin or WhatsApp stays disconnected for 5 minutes, when it gives
+up on a Garmin message, and when it can't run (an expired Garmin login, for example). Alerts go to every channel
+you set; use one besides WhatsApp, which can't tell you that WhatsApp is down.
+
+```yaml
+alerts:
+  whatsapp: "4791234567@c.us"
+  ntfy:    { url: "https://ntfy.sh/my-secret-topic", token: "" }  # push notification
+  webhook: { url: "https://example.com/hook" }                    # JSON: type, message, time
+  email:   { host: "smtp.example.com", port: 587, username: "me@example.com",
+             password: "...", to: ["me@example.com"] }
+```
+
+*Send test alert* on the *Config* tab tries every channel of the saved config. A topic or
+webhook address is not treated as a secret: it is shown on the page and is in backups
+without a passphrase. A relay that is not running at all can't alert; watch `/healthz` or the
+Docker health status for that.
+
+## Backup and restore
+
+On the *Config* tab, or with the `backup` and `restore` commands:
+
+- **With a passphrase** (8+ characters) the backup is the complete `config.yaml`, secrets
+  included, encrypted (AES-256-GCM). Nobody can open it without the passphrase, you included.
+- **Without one** it is a readable YAML file with the secrets left out. Restoring it keeps
+  the secrets that are in place, so it does not set up a new machine on its own.
+
+A plain copy of `config.yaml` can be restored too. A backup is checked before anything is
+replaced, and the config it replaces is kept as `config.yaml.bak`, secrets included. Restart
+the relay to apply it.
+
+```bash
+docker compose run --rm relay backup  -config /data/config.yaml
+docker compose run --rm relay restore -config /data/config.yaml -in /data/<backup file>
+```
+
+Set `RELAY_BACKUP_PASSPHRASE` to run these without a prompt. Garmin logins and OpenWA's
+WhatsApp pairing are not in the backup: log in again on a new machine.
 
 ## Service plan
 
@@ -149,7 +246,8 @@ mappings:
   - { name: "Dad (inReach)", garmin: "+4798765432", whatsapp: "4791234567@c.us" }
 routes:   []                      # optional
 fallback: { whatsapp: "" }        # optional catch-all chat
-alerts:   { whatsapp: "" }        # optional: a chat for "Garmin disconnected" alerts
+history:  { days: 7 }             # messages on the admin page; 0 = none
+alerts:   { whatsapp: "" }        # optional, see Alerts
 admin:    { listen: "" }          # optional web page
 ```
 
@@ -171,6 +269,8 @@ delivery to the relay.
 | `login` / `logout` | Log the relay in to Garmin by SMS code / remove its session |
 | `plan-login` | Log the plan account (`plan.phone`) in, in its own session |
 | `plan` | Show the plan account's inReach service plan |
+| `backup [-out <path>]` | Write a config backup (see [Backup and restore](#backup-and-restore)) |
+| `restore -in <path>` | Restore the config from a backup |
 | `run` | Start the relay (the default) |
 | `status` | Check the config, the Garmin session and the OpenWA session and webhook |
 | `test-whatsapp [-to <chatId>]` | Send a test message to every mapped chat |
@@ -192,8 +292,7 @@ Live tests against real services use the `live` build tag; the environment varia
 needs are listed at the top of every `*_live_test.go` file. `scripts/live-test.sh` runs the
 Garmin ones in Docker.
 
-Known limits: WhatsApp messages OpenWA failed to deliver after its retries are not forwarded,
-and Garmin messages missed during a connection outage are not fetched afterwards.
+Known limit: WhatsApp messages OpenWA failed to deliver after its retries are not forwarded.
 
 See [CHANGELOG.md](CHANGELOG.md) for changes. MIT licensed, see [LICENSE](LICENSE); upstream
 copyright is retained.

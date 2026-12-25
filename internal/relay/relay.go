@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -24,6 +25,8 @@ type garminAPI interface {
 	DownloadMedia(ctx context.Context, msgUUID, mediaID, messageID, conversationID uuid.UUID, mediaType gm.MediaType) ([]byte, error)
 	GetConversationDetail(ctx context.Context, conversationID uuid.UUID, opts ...gm.GetConversationDetailOption) (*gm.ConversationDetailModel, error)
 	GetConversationMembers(ctx context.Context, conversationID uuid.UUID) ([]gm.UserInfoModel, error)
+	GetConversations(ctx context.Context, opts ...gm.GetConversationsOption) (*gm.GetConversationsModel, error)
+	GetUpdatedStatuses(ctx context.Context, afterDate time.Time, opts ...gm.GetUpdatedStatusesOption) (*gm.GetUpdatedStatusesResponse, error)
 }
 
 // whatsApp is the part of *OpenWA the relay uses (an interface for tests).
@@ -32,6 +35,7 @@ type whatsApp interface {
 	SendImage(ctx context.Context, to string, data []byte, mime, filename, caption string) (string, error)
 	SendVoiceNote(ctx context.Context, to string, data []byte, mime string) (string, error)
 	DownloadMedia(ctx context.Context, chatID, messageID string, maxBytes int64) ([]byte, string, error)
+	React(ctx context.Context, chatID, messageID, emoji string) error
 }
 
 // Relay bridges Garmin Messenger and WhatsApp (via OpenWA) using a
@@ -51,6 +55,9 @@ type Relay struct {
 	markDelivered func(conversationID, messageID uuid.UUID)
 
 	store    *MsgStore
+	state    *State
+	outbox   *Outbox
+	history  *History             // nil when no history is kept
 	byGarmin map[string]Mapping   // garminKeys of each mapping's address -> mapping
 	byChat   map[string][]Mapping // WhatsApp chat ID -> mappings
 	own      map[string]bool      // garminKeys of garmin.phone
@@ -64,11 +71,15 @@ type Relay struct {
 
 	garminQ chan gm.MessageModel
 	waQ     chan *WAMessage
-	seen    *seenSet
-	httpSrv *http.Server
-	health  *health
-	stats   *stats
-	started time.Time
+	statusQ chan garminStatus
+	// catchUpNow asks for a look for missed Garmin messages.
+	catchUpNow chan struct{}
+	workers    sync.WaitGroup
+	seen       *seenSet
+	httpSrv    *http.Server
+	health     *health
+	stats      *stats
+	started    time.Time
 }
 
 // New creates a Relay. Call Resume, then Run.
@@ -90,11 +101,14 @@ func New(cfg *Config, log *slog.Logger) (*Relay, error) {
 	r := newRelay(cfg, log, api, ow, store)
 	r.auth, r.hermes, r.sr, r.ow = auth, api, sr, ow
 	r.markDelivered = sr.MarkAsDelivered
-	r.alerter = NewAlerter(cfg.Alerts, ow, log)
+	r.alerter = NewAlerter(cfg.Alerts, ow, r.state, log)
 	return r, nil
 }
 
 func newRelay(cfg *Config, log *slog.Logger, garmin garminAPI, wa whatsApp, store *MsgStore) *Relay {
+	dir := filepath.Dir(store.path)
+	// Remember messages for longer than catching up looks back.
+	remember := max(24*time.Hour, time.Duration(cfg.Forwarding.CatchUpHours)*time.Hour) + catchUpOverlap
 	r := &Relay{
 		cfg:           cfg,
 		log:           log,
@@ -102,6 +116,9 @@ func newRelay(cfg *Config, log *slog.Logger, garmin garminAPI, wa whatsApp, stor
 		wa:            wa,
 		markDelivered: func(uuid.UUID, uuid.UUID) {},
 		store:         store,
+		state:         OpenState(dir, cfg.Garmin.Phone, log),
+		outbox:        OpenOutbox(dir, log),
+		history:       OpenHistory(dir, cfg.History.Days, log),
 		byGarmin:      map[string]Mapping{},
 		byChat:        map[string][]Mapping{},
 		own:           map[string]bool{},
@@ -111,10 +128,15 @@ func newRelay(cfg *Config, log *slog.Logger, garmin garminAPI, wa whatsApp, stor
 		members:       map[uuid.UUID][]gm.UserInfoModel{},
 		garminQ:       make(chan gm.MessageModel, 100),
 		waQ:           make(chan *WAMessage, 100),
-		seen:          newSeenSet(24 * time.Hour),
+		statusQ:       make(chan garminStatus, 100),
+		catchUpNow:    make(chan struct{}, 1),
+		seen:          newSeenSet(remember),
 		health:        newHealth(nil),
-		stats:         &stats{},
 		started:       time.Now(),
+	}
+	r.stats = &stats{r.state}
+	for k, t := range r.state.seen() {
+		r.seen.ids[k] = t
 	}
 	for _, m := range cfg.Mappings {
 		for _, k := range garminKeys(m.Garmin) {
@@ -190,6 +212,9 @@ func (r *Relay) senderAddress(ctx context.Context, conv uuid.UUID, from string) 
 	if ok {
 		return addr
 	}
+	if m, ok := r.byGarmin[key]; ok {
+		return m.Garmin
+	}
 	if _, err := r.membersOf(ctx, conv); err != nil {
 		r.log.Debug("Could not resolve Garmin sender", "from", from, "error", err)
 		return from
@@ -206,16 +231,16 @@ func (r *Relay) senderAddress(ctx context.Context, conv uuid.UUID, from string) 
 // message was also sent to, in config order and without duplicates, and the
 // names of those routes. The sender and the relay's own account are not
 // recipients.
-func (r *Relay) routeChatsFor(ctx context.Context, msg gm.MessageModel, from string) (chats, names []string) {
+func (r *Relay) routeChatsFor(ctx context.Context, msg gm.MessageModel, from string) (chats, names []string, err error) {
 	if len(r.cfg.Routes) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	recipients := append([]string(nil), msg.To...)
 	if len(recipients) == 0 {
 		members, err := r.membersOf(ctx, msg.ConversationID)
 		if err != nil {
 			r.log.Warn("Could not read conversation members for routing", "conversation", msg.ConversationID, "error", err)
-			return nil, nil
+			return nil, nil, err
 		}
 		for _, m := range members {
 			switch {
@@ -253,7 +278,7 @@ func (r *Relay) routeChatsFor(ctx context.Context, msg gm.MessageModel, from str
 			}
 		}
 	}
-	return chats, names
+	return chats, names, nil
 }
 
 // senderLabel names a Garmin sender in a shared chat: the name of the
@@ -265,10 +290,15 @@ func (r *Relay) senderLabel(from string) string {
 	return from
 }
 
-// Resume loads the saved Garmin session from disk.
+// Resume loads the saved Garmin session from disk. That Garmin can't be
+// reached is no error: Run waits for it.
 func (r *Relay) Resume(ctx context.Context) error {
 	if err := r.auth.Resume(ctx); err != nil {
-		return err
+		if !Transient(err) {
+			return err
+		}
+		// The login is loaded; every request refreshes its token if needed.
+		r.log.Warn("Could not refresh the Garmin login; trying again when connecting", "error", err)
 	}
 	return checkSessionAccount(r.auth.Phone(), r.cfg.Garmin.Phone)
 }
@@ -308,16 +338,65 @@ func shortID(id string) string {
 	return id
 }
 
+// checkGarmin checks that Garmin accepts the login.
+func (r *Relay) checkGarmin(ctx context.Context) error {
+	c, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	_, err := r.hermes.GetConversations(c, gm.WithLimit(1))
+	switch {
+	case err == nil:
+		return nil
+	case Transient(err):
+		return fmt.Errorf("connecting to Garmin Messenger: %w", err)
+	}
+	return fmt.Errorf("connecting to Garmin Messenger: %w\n\nRun 'garmin-openwa-relay login' to authenticate", err)
+}
+
+// connectGarmin keeps the Garmin connection up until ctx is cancelled. While
+// Garmin can't be reached the rest of the relay goes on, so that messages from
+// WhatsApp are taken and kept. It returns an error only when someone has to act.
+func (r *Relay) connectGarmin(ctx context.Context, err error) error {
+	for failures := 0; ctx.Err() == nil; {
+		if err == nil {
+			started := time.Now()
+			err = r.sr.Start(ctx)
+			if ctx.Err() != nil {
+				break
+			}
+			if time.Since(started) > disconnectAlertAfter {
+				failures = 0
+			}
+			if err != nil {
+				err = fmt.Errorf("SignalR: %w", err)
+			}
+		} else if !Transient(err) {
+			return err
+		}
+		wait := RetryDelay(failures)
+		failures++
+		r.log.Warn("Garmin Messenger can't be reached; trying again", "in", wait.String(), "error", err)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(wait):
+		}
+		err = r.checkGarmin(ctx)
+	}
+	return nil
+}
+
 // Run connects both sides and blocks until ctx is cancelled.
 func (r *Relay) Run(ctx context.Context) error {
-	if _, err := r.hermes.GetConversations(ctx, gm.WithLimit(1)); err != nil {
-		if Transient(err) {
-			return fmt.Errorf("connecting to Garmin Messenger: %w", err)
-		}
-		r.alerter.Send(AlertSessionExpired, fmt.Sprintf("Garmin session invalid (%v). Run 'garmin-openwa-relay login'.", err))
-		return fmt.Errorf("connecting to Garmin Messenger: %w\n\nRun 'garmin-openwa-relay login' to authenticate", err)
+	// The workers end with Run, also when it ends by itself.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	garminErr := r.checkGarmin(ctx)
+	switch {
+	case garminErr == nil:
+		r.log.Info("Connected to Garmin Messenger", r.garminSessionAttrs()...)
+	case !Transient(garminErr):
+		return garminErr
 	}
-	r.log.Info("Connected to Garmin Messenger", r.garminSessionAttrs()...)
 
 	sessionID, err := r.ow.SessionID(ctx)
 	if err != nil {
@@ -351,24 +430,23 @@ func (r *Relay) Run(ctx context.Context) error {
 		r.log.Info("OpenWA webhook registered", "id", id, "url", wh.URL, "created", created, "chats", len(r.inboundChats()))
 	}
 
-	go r.garminWorker(ctx)
-	go r.waWorker(ctx)
-
 	r.sr.OnMessage(func(msg gm.MessageModel) {
 		select {
 		case r.garminQ <- msg:
 		default:
-			r.log.Error("Garmin queue full, dropping message", "msg_id", msg.MessageID)
+			r.log.Error("Garmin queue full; the message is picked up by the next look for missed ones", "msg_id", msg.MessageID)
 		}
 	})
+	r.sr.OnStatusUpdate(r.queueStatus)
 
-	watch := newDisconnectWatch(disconnectAlertAfter, func() {
-		r.alerter.Send(AlertSignalRDisconnect, "Garmin SignalR has been disconnected for 5+ minutes.")
+	watch := newDisconnectWatch(disconnectAlertAfter, func() bool {
+		return r.alerter.Send(AlertSignalRDisconnect, "Garmin Messenger has not been connected for 5 minutes or more. The relay keeps trying.")
 	})
 	// When Run returns this relay is gone: a pending alert would report a
 	// connection that is never coming back, while the next relay (after a
 	// restart or config reload) has its own watch.
 	defer watch.stop()
+	watch.arm()
 	r.sr.OnOpen(func() {
 		n, downFor := watch.opened()
 		attrs := append([]any{"connection", n}, r.garminSessionAttrs()...)
@@ -377,6 +455,9 @@ func (r *Relay) Run(ctx context.Context) error {
 		}
 		r.log.Info("SignalR connected", attrs...)
 		r.health.setConnected(true)
+		r.state.working()
+		r.outbox.Kick(ToGarmin)
+		r.lookForMissed()
 	})
 	r.sr.OnClose(func() {
 		r.health.setConnected(false)
@@ -392,15 +473,22 @@ func (r *Relay) Run(ctx context.Context) error {
 	r.sr.OnError(func(err error) { r.log.Error("SignalR error", "error", err) })
 
 	r.log.Info("Relaying", "mappings", len(r.cfg.Mappings), "routes", len(r.cfg.Routes), "fallback", r.cfg.Fallback.WhatsApp != "")
-	if err := r.sr.Start(ctx); err != nil && ctx.Err() == nil {
-		return fmt.Errorf("SignalR: %w", err)
+	for _, worker := range []func(context.Context){
+		r.garminWorker, r.waWorker, r.statusWorker, r.catchUpWorker, r.watchWhatsApp,
+		func(ctx context.Context) { r.outboxWorker(ctx, ToWhatsApp) },
+		func(ctx context.Context) { r.outboxWorker(ctx, ToGarmin) },
+	} {
+		r.workers.Go(func() { worker(ctx) })
 	}
-	return nil
+	return r.connectGarmin(ctx, garminErr)
 }
 
-// Stop shuts down the SignalR connection and the webhook server.
+// Stop shuts down the SignalR connection and the webhook server, and waits
+// for the workers: the next relay uses the same files. Run has returned.
 func (r *Relay) Stop() {
 	r.sr.Stop()
+	defer r.drainWhatsApp()
+	defer r.workers.Wait()
 	if r.httpSrv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -458,15 +546,30 @@ func (r *Relay) inboundChats() []string {
 	return chats
 }
 
+// drainWhatsApp queues the messages OpenWA has delivered but the worker did
+// not get to: OpenWA does not send them again.
+func (r *Relay) drainWhatsApp() {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for {
+		select {
+		case m := <-r.waQ:
+			r.handleWAMessage(ctx, m)
+		default:
+			return
+		}
+	}
+}
+
 func (r *Relay) garminWorker(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case msg := <-r.garminQ:
-			c, cancel := context.WithTimeout(ctx, 2*time.Minute)
-			r.handleGarminMessage(c, msg)
-			cancel()
+			if !r.handleGarminMessage(ctx, msg) && ctx.Err() == nil {
+				time.AfterFunc(catchUpRetry, r.lookForMissed)
+			}
 		}
 	}
 }
@@ -508,32 +611,56 @@ func (r *Relay) onWebhook(d WebhookDelivery) WebhookResult {
 // Garmin -> WhatsApp
 // ---------------------------------------------------------------------------
 
-func (r *Relay) handleGarminMessage(ctx context.Context, msg gm.MessageModel) {
+// Time limits for the steps of posting a Garmin message. They are apart, so
+// that an attachment that hangs leaves time for the text.
+const (
+	lookupTimeout = time.Minute
+	mediaTimeout  = 90 * time.Second
+	textTimeout   = 45 * time.Second
+)
+
+// handleGarminMessage forwards a message. It reports false when that has to be
+// done again by the next look for missed messages.
+func (r *Relay) handleGarminMessage(ctx context.Context, msg gm.MessageModel) (handled bool) {
 	from := derefStr(msg.From)
 	log := r.log.With("garmin_msg", msg.MessageID, "from", from)
 
 	if !r.seen.add("g:" + msg.MessageID.String()) {
 		log.Debug("Duplicate Garmin message, skipping")
-		return
+		return true
 	}
+	defer func() {
+		if handled {
+			r.state.markSeen("g:"+msg.MessageID.String(), r.seen.ttl)
+		} else {
+			r.seen.remove("g:" + msg.MessageID.String())
+		}
+	}()
 	if msg.MessageType.IsReaction() {
 		log.Debug("Skipping Garmin reaction")
-		return
+		return true
 	}
 	if r.own[normalizeGarminAddr(from)] {
 		log.Debug("Skipping message sent by the relay's own Garmin account")
-		return
+		return true
 	}
 
 	// Garmin may report the sender as a user ID. Labels and reply recipients
 	// need the address it stands for; mappings match either form.
-	if addr := r.senderAddress(ctx, msg.ConversationID, from); addr != from {
+	lookup, cancel := context.WithTimeout(ctx, lookupTimeout)
+	defer cancel()
+	if addr := r.senderAddress(lookup, msg.ConversationID, from); addr != from {
 		log = log.With("address", addr)
 		from = addr
 	}
 	type target struct{ chat, label string }
 	var targets []target
-	if chats, names := r.routeChatsFor(ctx, msg, from); len(chats) > 0 {
+	chats, names, err := r.routeChatsFor(lookup, msg, from)
+	if err != nil && r.cfg.Forwarding.CatchUpHours > 0 && retryable(err) {
+		log.Warn("Could not find out where a Garmin message goes; the next look for missed messages tries again")
+		return false
+	}
+	if len(chats) > 0 {
 		log = log.With("routes", names)
 		for _, c := range chats {
 			targets = append(targets, target{c, r.senderLabel(from)})
@@ -543,27 +670,117 @@ func (r *Relay) handleGarminMessage(ctx context.Context, msg gm.MessageModel) {
 	}
 	if len(targets) == 0 {
 		log.Warn("No route, mapping or fallback for Garmin message — dropping")
-		return
+		e := r.garminEntry(msg, from, "")
+		e.Status = HistoryDropped
+		r.history.Add(e)
+		return true
 	}
 
-	delivered := false
+	delivered, waiting := false, false
 	for _, t := range targets {
-		if r.postGarminMessage(ctx, log.With("chat", t.chat), msg, from, t.chat, t.label) {
-			delivered = true
+		log := log.With("chat", t.chat)
+		r.state.contact(t.chat, from, sentOr(msg.SentAt, messageTime(msg)), r.positionOf(msg, from))
+		e := r.garminEntry(msg, from, t.chat)
+		e.Status = HistoryWaiting
+		job := Job{To: ToWhatsApp, Chat: t.chat, Garmin: from, Label: t.label, Msg: &msg, HistoryID: r.history.Add(e)}
+		if r.outbox.AddBehind(job) {
+			log.Info("Garmin message queued behind others that wait for this chat")
+			waiting = true
+			continue
+		}
+		res := r.postGarminMessage(ctx, log, msg, from, t.chat, t.label, WholeMessage)
+		delivered = delivered || res.posted
+		switch {
+		case res.again != nil:
+			waiting = true
+			log.Warn("Could not deliver everything to WhatsApp; the rest is queued and tried again", "error", res.again)
+			r.history.SetStatus(job.HistoryID, HistoryWaiting, res.again)
+			job.Part = res.left
+			r.outbox.Add(job, res.again)
+		case res.posted:
+			r.history.SetStatus(job.HistoryID, HistorySent, res.err)
+		default:
+			r.history.SetStatus(job.HistoryID, HistoryFailed, res.err)
 		}
 	}
-	r.stats.garminToWA(delivered)
-	if !delivered {
+	if delivered {
+		r.markDelivered(msg.ConversationID, msg.MessageID)
+		r.outbox.Kick(ToWhatsApp) // WhatsApp works: no need for the others to wait
+	} else if !waiting {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return false // the relay is stopping: the next one catches up on it
+		}
 		log.Warn("Nothing was delivered to WhatsApp")
-		return
 	}
-	r.markDelivered(msg.ConversationID, msg.MessageID)
+	if delivered || !waiting {
+		r.stats.garminToWA(delivered)
+	}
+	return true
 }
 
-// postGarminMessage posts one Garmin message in one WhatsApp chat and records
-// it for reply routing. It reports whether anything was posted.
-func (r *Relay) postGarminMessage(ctx context.Context, log *slog.Logger, msg gm.MessageModel, from, chat, label string) bool {
-	text := r.formatGarminText(msg)
+// garminEntry describes a Garmin message for the history.
+func (r *Relay) garminEntry(msg gm.MessageModel, from, chat string) HistoryEntry {
+	e := HistoryEntry{To: ToWhatsApp, Garmin: from, Chat: chat, Text: r.formatGarminText(msg)}
+	if l := r.senderLabel(from); l != from {
+		e.Name = l
+	}
+	if at := sentOr(msg.SentAt, messageTime(msg)); !at.IsZero() {
+		e.SentAt = at.Local() // the page shows times in the relay's zone
+	}
+	switch {
+	case msg.MediaID == nil || msg.MediaType == nil:
+	case *msg.MediaType == gm.MediaTypeAudioOgg:
+		e.Kind = "voice"
+	default:
+		e.Kind = "image"
+	}
+	return e
+}
+
+// sentOr returns sentAt, or got when that is not known.
+func sentOr(sentAt *time.Time, got time.Time) time.Time {
+	if sentAt != nil {
+		return *sentAt
+	}
+	return got
+}
+
+// positionOf returns the position a message was sent from, or nil when it has
+// none or positions are not forwarded.
+func (r *Relay) positionOf(msg gm.MessageModel, from string) *Position {
+	if !r.cfg.Forwarding.ForwardLocation || formatLocation("", msg.UserLocation) == "" {
+		return nil
+	}
+	at := sentOr(msg.SentAt, messageTime(msg))
+	if t := msg.UserLocation.LocationUpdatedTime; t != nil && !t.IsZero() {
+		at = *t
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	return &Position{Name: r.senderLabel(from), Location: *msg.UserLocation, Time: at}
+}
+
+// postResult is how posting a Garmin message went.
+type postResult struct {
+	posted bool  // the message, or what there was to post of it, is in the chat
+	again  error // set when what is left is worth trying again later
+	left   Part  // what is left then
+	err    error // what went wrong for good
+}
+
+// postGarminMessage posts one Garmin message, or the part of it that is left,
+// in one WhatsApp chat and records it for reply routing. An attachment that
+// can't be posted now does not hold up the text.
+func (r *Relay) postGarminMessage(ctx context.Context, log *slog.Logger, msg gm.MessageModel, from, chat, label string, part Part) (res postResult) {
+	res.left = part
+	text := ""
+	if part != OnlyMedia {
+		text = r.formatGarminText(msg)
+	}
+	if note := lateNote(msg); note != "" {
+		text = appendLine(text, note)
+	}
 	if label != "" {
 		if text == "" {
 			text = "*" + label + "*"
@@ -572,33 +789,8 @@ func (r *Relay) postGarminMessage(ctx context.Context, log *slog.Logger, msg gm.
 		}
 	}
 
-	var sentIDs []string
-	textSent := false
-
-	if msg.MediaID != nil && msg.MediaType != nil {
-		if r.cfg.Forwarding.ForwardMedia {
-			ids, captioned, err := r.forwardGarminMedia(ctx, chat, msg, text)
-			sentIDs = append(sentIDs, ids...)
-			textSent = captioned
-			if err != nil {
-				log.Error("Forwarding Garmin media failed", "error", err)
-				text = appendLine(text, "_[attachment could not be forwarded]_")
-			}
-		} else {
-			text = appendLine(text, "_[attachment not forwarded]_")
-		}
-	}
-
-	if !textSent && strings.TrimSpace(text) != "" {
-		id, err := r.wa.SendText(ctx, chat, text)
-		if err != nil {
-			log.Error("Sending to WhatsApp failed", "error", err)
-		} else {
-			sentIDs = append(sentIDs, id)
-		}
-	}
-
-	for _, id := range sentIDs {
+	posted := func(id string) {
+		res.posted = true
 		if err := r.store.Add(Forwarded{
 			Stanza:         stanzaID(id),
 			ChatID:         chat,
@@ -609,10 +801,64 @@ func (r *Relay) postGarminMessage(ctx context.Context, log *slog.Logger, msg gm.
 			log.Warn("Could not record forwarded message", "error", err)
 		}
 	}
-	if len(sentIDs) > 0 {
-		log.Info("Forwarded Garmin message to WhatsApp", "parts", len(sentIDs))
+
+	var mediaErr error // of an attachment that is tried again
+	if msg.MediaID != nil && msg.MediaType != nil && part != OnlyText {
+		if r.cfg.Forwarding.ForwardMedia {
+			c, cancel := context.WithTimeout(ctx, mediaTimeout)
+			ids, captioned, err := r.forwardGarminMedia(c, chat, msg, text)
+			cancel()
+			for _, id := range ids {
+				posted(id)
+			}
+			switch {
+			case r.willRetry(err) && (part == OnlyMedia || ctx.Err() != nil):
+				res.again = err
+				return res
+			case r.willRetry(err):
+				mediaErr = err
+				text = appendLine(text, "_[the attachment follows when it can be fetched and posted]_")
+			case err != nil:
+				log.Error("Forwarding Garmin media failed", "error", err)
+				res.err = err
+				if part == OnlyMedia {
+					text = "" // no second label: only the note
+				}
+				text = appendLine(text, "_[attachment could not be forwarded]_")
+			default:
+				res.left = OnlyText
+				if captioned || part == OnlyMedia {
+					text = ""
+				}
+			}
+		} else {
+			text = appendLine(text, "_[attachment not forwarded]_")
+		}
 	}
-	return len(sentIDs) > 0
+
+	if strings.TrimSpace(text) != "" {
+		c, cancel := context.WithTimeout(ctx, textTimeout)
+		id, err := r.wa.SendText(c, chat, text)
+		cancel()
+		switch {
+		case r.willRetry(err):
+			res.again, res.posted = err, false
+			return res
+		case err != nil:
+			log.Error("Sending to WhatsApp failed", "error", err)
+			res.err = err
+		default:
+			posted(id)
+		}
+	}
+	res.posted = res.posted || part == OnlyText
+	if mediaErr != nil {
+		res.again, res.left = mediaErr, OnlyMedia
+	}
+	if res.posted {
+		log.Info("Forwarded Garmin message to WhatsApp")
+	}
+	return res
 }
 
 // chatForGarmin returns the WhatsApp chat for a Garmin sender and, when the
@@ -694,10 +940,10 @@ func (r *Relay) forwardGarminMedia(ctx context.Context, chat string, msg gm.Mess
 	case gm.MediaTypeImageAvif:
 		jpg, err := transcodeImageToJPEG(ctx, data)
 		if err != nil {
-			return nil, false, fmt.Errorf("converting AVIF to JPEG: %w", err)
+			return nil, false, stopping(ctx, fmt.Errorf("converting AVIF to JPEG: %w", err))
 		}
 		id, err := r.wa.SendImage(ctx, chat, jpg, "image/jpeg", "inreach.jpg", caption)
-		if err != nil && caption != "" {
+		if err != nil && caption != "" && !r.willRetry(err) {
 			// The caption option is the least certain part of the API; retry bare.
 			r.log.Warn("sendImage with caption failed, retrying without", "error", err)
 			id, err = r.wa.SendImage(ctx, chat, jpg, "image/jpeg", "inreach.jpg", "")
@@ -757,10 +1003,17 @@ func (r *Relay) handleWAMessage(ctx context.Context, m *WAMessage) {
 		return
 	}
 
+	if m.ID != "" {
+		defer r.state.markSeen("w:"+chat+":"+m.ID, r.seen.ttl)
+	}
+	if r.command(ctx, m) {
+		return
+	}
+
 	target, hint := r.routeWA(m)
 	if target == "" {
 		if hint != "" {
-			r.notify(ctx, chat, hint)
+			_ = r.notify(ctx, chat, hint)
 		} else {
 			log.Debug("Message from an unmapped chat, ignoring")
 		}
@@ -768,18 +1021,53 @@ func (r *Relay) handleWAMessage(ctx context.Context, m *WAMessage) {
 	}
 	log = log.With("garmin_to", target)
 
-	err := r.sendToGarmin(ctx, []string{target}, m)
+	kind := m.Type
+	if kind == "text" {
+		kind = ""
+	}
+	e := HistoryEntry{To: ToGarmin, Garmin: target, Chat: chat, Name: m.SenderName(), Kind: kind, Text: m.Text(), Status: HistoryWaiting}
+	if m.Location != nil {
+		e.Text = strings.TrimSpace(fmt.Sprintf("📍 %.5f, %.5f %s", m.Location.Latitude, m.Location.Longitude, e.Text))
+	}
+	e.SentAt = m.SentTime()
+	histID := r.history.Add(e)
+
+	ids, err := gm.NewMessageIDs()
+	if err == nil {
+		job := Job{To: ToGarmin, Chat: chat, Garmin: target, WA: m, IDs: &ids, HistoryID: histID}
+		if r.outbox.AddBehind(job) {
+			log.Info("WhatsApp message queued behind others that wait for Garmin")
+			return
+		}
+		err = r.sendToGarmin(ctx, []string{target}, m, ids, histID)
+	}
+	if !r.willRetry(err) {
+		r.finishToGarmin(ctx, log, m, histID, err)
+		return
+	}
+	log.Warn("Could not reach Garmin; the message is queued and tried again", "error", err)
+	r.history.SetStatus(histID, HistoryWaiting, err)
+	stopped := errors.Is(ctx.Err(), context.Canceled)
+	r.outbox.Add(Job{To: ToGarmin, Chat: chat, Garmin: target, WA: m, IDs: &ids, HistoryID: histID, Told: !stopped}, err)
+	if !stopped {
+		r.tellWaiting(ctx, m)
+	}
+}
+
+// finishToGarmin records and reports how sending m to Garmin ended.
+func (r *Relay) finishToGarmin(ctx context.Context, log *slog.Logger, m *WAMessage, histID string, err error) {
+	r.stats.waToGarmin(err == nil)
 	switch {
 	case errors.Is(err, errUnsupported):
-		r.stats.waToGarmin(false)
-		r.notify(ctx, chat, fmt.Sprintf("%s messages can't be sent to Garmin; only text, photos, voice notes and locations are relayed.", m.Type))
+		r.history.SetStatus(histID, HistoryFailed, err)
+		_ = r.notify(ctx, m.Chat(), fmt.Sprintf("%s messages can't be sent to Garmin; only text, photos, voice notes and locations are relayed.", m.Type))
 	case err != nil:
-		r.stats.waToGarmin(false)
 		log.Error("Sending to Garmin failed", "error", err)
-		r.notify(ctx, chat, "Could not deliver to Garmin: "+err.Error())
+		r.history.SetStatus(histID, HistoryFailed, err)
+		_ = r.notify(ctx, m.Chat(), "Could not deliver to Garmin: "+err.Error())
 	default:
-		r.stats.waToGarmin(true)
 		log.Info("Forwarded WhatsApp message to Garmin")
+		r.outbox.Kick(ToGarmin) // Garmin works: no need for the others to wait
 	}
 }
 
@@ -812,9 +1100,31 @@ func (r *Relay) routeWA(m *WAMessage) (target, hint string) {
 	return "", ""
 }
 
-func (r *Relay) sendToGarmin(ctx context.Context, to []string, m *WAMessage) error {
+// sendToGarmin sends m with the given IDs, which a retry reuses, and follows
+// its delivery.
+func (r *Relay) sendToGarmin(ctx context.Context, to []string, m *WAMessage, ids gm.MessageIDs, histID string) error {
 	text := m.Text()
+	sent := func(res *gm.SendMessageV2Response, err error) error {
+		if err != nil {
+			return err
+		}
+		r.history.SetStatus(histID, HistorySent, nil)
+		if res.MessageID == uuid.Nil {
+			return nil
+		}
+		o := Outgoing{Chat: m.Chat(), WAID: m.ID, Text: m.Summary(), HistoryID: histID, SentAt: time.Now()}
+		if early := r.state.track(res.MessageID, o); early != "" {
+			r.applyStatus(ctx, res.MessageID, early)
+		}
+		return nil
+	}
+	withIDs := gm.WithMessageIDs(ids)
+	late := ""
+	if at := m.SentTime(); !at.IsZero() && time.Since(at) >= lateAfter {
+		late = " (sent " + shortTime(at) + ")"
+	}
 	prefix := func(s string) string {
+		s = strings.TrimSpace(s + late)
 		// Group chats and route chats are shared, so the Garmin user needs
 		// to know who wrote.
 		if !r.cfg.Forwarding.PrefixSenderName || (!m.IsGroupChat() && !r.routeChats[m.Chat()]) {
@@ -831,8 +1141,7 @@ func (r *Relay) sendToGarmin(ctx context.Context, to []string, m *WAMessage) err
 		if text == "" {
 			return nil
 		}
-		_, err := r.garmin.SendMessage(ctx, to, prefix(text))
-		return err
+		return sent(r.garmin.SendMessage(ctx, to, prefix(text), withIDs))
 
 	case "location":
 		if m.Location == nil {
@@ -842,8 +1151,7 @@ func (r *Relay) sendToGarmin(ctx context.Context, to []string, m *WAMessage) err
 		if text != "" {
 			body += " " + text
 		}
-		_, err := r.garmin.SendMessage(ctx, to, prefix(body))
-		return err
+		return sent(r.garmin.SendMessage(ctx, to, prefix(body), withIDs))
 
 	case "image":
 		data, err := r.downloadWAMedia(ctx, m)
@@ -852,10 +1160,9 @@ func (r *Relay) sendToGarmin(ctx context.Context, to []string, m *WAMessage) err
 		}
 		avif, err := transcodeImageToAVIF(ctx, data)
 		if err != nil {
-			return fmt.Errorf("converting image: %w", err)
+			return stopping(ctx, fmt.Errorf("converting image: %w", err))
 		}
-		_, err = r.garmin.SendMediaMessage(ctx, to, prefix(text), avif, gm.MediaTypeImageAvif)
-		return err
+		return sent(r.garmin.SendMediaMessage(ctx, to, prefix(text), avif, gm.MediaTypeImageAvif, withIDs))
 
 	case "voice", "audio":
 		data, err := r.downloadWAMedia(ctx, m)
@@ -864,19 +1171,18 @@ func (r *Relay) sendToGarmin(ctx context.Context, to []string, m *WAMessage) err
 		}
 		ogg, err := transcodeAudioToOGG(ctx, data)
 		if err != nil {
-			return fmt.Errorf("converting audio: %w", err)
+			return stopping(ctx, fmt.Errorf("converting audio: %w", err))
 		}
-		var opts []gm.SendMessageOption
+		opts := []gm.SendMessageOption{withIDs}
 		if ms := getAudioDurationMs(ctx, ogg); ms > 0 {
 			opts = append(opts, gm.WithMediaMetadata(gm.MediaMetadata{DurationMs: &ms}))
 		}
-		_, err = r.garmin.SendMediaMessage(ctx, to, prefix(text), ogg, gm.MediaTypeAudioOgg, opts...)
-		return err
+		return sent(r.garmin.SendMediaMessage(ctx, to, prefix(text), ogg, gm.MediaTypeAudioOgg, opts...))
 
 	default:
 		// Video, documents, stickers, ... : relay the caption if there is one.
 		if text != "" {
-			if _, err := r.garmin.SendMessage(ctx, to, prefix(text)); err != nil {
+			if err := sent(r.garmin.SendMessage(ctx, to, prefix(text), withIDs)); err != nil {
 				return err
 			}
 		}
@@ -910,10 +1216,15 @@ func (r *Relay) downloadWAMedia(ctx context.Context, m *WAMessage) ([]byte, erro
 }
 
 // notify posts a short relay notice in a WhatsApp chat.
-func (r *Relay) notify(ctx context.Context, chat, text string) {
-	if _, err := r.wa.SendText(ctx, chat, "⚠️ "+text); err != nil {
+func (r *Relay) notify(ctx context.Context, chat, text string) error {
+	// The delivery it is about may have used up its time.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	_, err := r.wa.SendText(ctx, chat, "⚠️ "+text)
+	if err != nil {
 		r.log.Warn("Could not post notice to WhatsApp", "chat", chat, "error", err)
 	}
+	return err
 }
 
 // ---------------------------------------------------------------------------
@@ -950,6 +1261,28 @@ func (s *seenSet) add(id string) bool {
 	}
 	s.ids[id] = now
 	return true
+}
+
+func (s *seenSet) has(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.ids[id]
+	return ok
+}
+
+func (s *seenSet) remove(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.ids, id)
+}
+
+// stopping marks an error as cancelled when ctx was: a converter killed
+// because the relay stops only reports that it was killed.
+func stopping(ctx context.Context, err error) error {
+	if c := ctx.Err(); errors.Is(c, context.Canceled) {
+		return fmt.Errorf("%w (%w)", err, c)
+	}
+	return err
 }
 
 func appendLine(s, line string) string {

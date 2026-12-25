@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -184,6 +185,29 @@ type sendMessageParams struct {
 	mediaType       *MediaType
 	mediaMetadata   *MediaMetadata
 	parentMessageID *uuid.UUID
+	ids             *MessageIDs
+}
+
+// MessageIDs are the IDs the sender gives a message. Sending the same message
+// again with the same ones lets Garmin recognise it as a repeat.
+type MessageIDs struct {
+	UUID    uuid.UUID `json:"uuid"`
+	OtaUUID uuid.UUID `json:"ota_uuid"`
+	MediaID uuid.UUID `json:"media_id"`
+}
+
+// NewMessageIDs returns fresh IDs for one message.
+func NewMessageIDs() (MessageIDs, error) {
+	ota, err := GenerateOTAUUID()
+	if err != nil {
+		return MessageIDs{}, fmt.Errorf("generating OTA UUID: %w", err)
+	}
+	return MessageIDs{UUID: uuid.New(), OtaUUID: ota, MediaID: uuid.New()}, nil
+}
+
+// WithMessageIDs sends the message with ids instead of fresh ones.
+func WithMessageIDs(ids MessageIDs) SendMessageOption {
+	return func(p *sendMessageParams) { p.ids = &ids }
 }
 
 // WithUserLocation sets the sender's location.
@@ -233,10 +257,12 @@ func (api *HermesAPI) SendMessage(ctx context.Context, to []string, body string,
 		opt(params)
 	}
 
-	msgUUID := uuid.New()
-	otaUUID, err := GenerateOTAUUID()
-	if err != nil {
-		return nil, fmt.Errorf("generating OTA UUID: %w", err)
+	if params.ids == nil {
+		ids, err := NewMessageIDs()
+		if err != nil {
+			return nil, err
+		}
+		params.ids = &ids
 	}
 
 	req := SendMessageRequest{
@@ -249,8 +275,8 @@ func (api *HermesAPI) SendMessage(ctx context.Context, to []string, body string,
 		MediaID:         params.mediaID,
 		MediaType:       params.mediaType,
 		MediaMetadata:   params.mediaMetadata,
-		UUID:            &msgUUID,
-		OtaUuid:         &otaUUID,
+		UUID:            &params.ids.UUID,
+		OtaUuid:         &params.ids.OtaUUID,
 		ParentMessageID: params.parentMessageID,
 	}
 
@@ -417,22 +443,43 @@ func (api *HermesAPI) UpdateMedia(ctx context.Context, req UpdateMediaRequest) (
 	return &result, nil
 }
 
+// ErrNoUploadURL is returned by SendMediaMessage when Garmin took the message
+// but gave no address to upload its file to.
+var ErrNoUploadURL = errors.New("no address from Garmin to upload the attachment to; the message may have arrived without it")
+
 // SendMediaMessage sends a message with a media attachment (convenience method).
 func (api *HermesAPI) SendMediaMessage(ctx context.Context, to []string, body string, fileData []byte, mediaType MediaType, opts ...SendMessageOption) (*SendMessageV2Response, error) {
+	params := &sendMessageParams{}
+	for _, opt := range opts {
+		opt(params)
+	}
 	mediaID := uuid.New()
+	if params.ids != nil {
+		mediaID = params.ids.MediaID
+	}
 	opts = append(opts, withMediaID(mediaID), withMediaType(mediaType))
 	result, err := api.SendMessage(ctx, to, body, opts...)
 	if err != nil {
 		return nil, err
 	}
-	if result.SignedUploadUrl != nil {
-		if err := api.UploadMedia(ctx, result.SignedUploadUrl, fileData); err != nil {
+	if result.SignedUploadUrl == nil {
+		// Seen as a success, the message would point to a file that is not there.
+		return nil, ErrNoUploadURL
+	}
+	// The message exists now: try hard to complete it.
+	for i := 0; ; i++ {
+		err = api.UploadMedia(ctx, result.SignedUploadUrl, fileData)
+		if err == nil {
+			return result, nil
+		}
+		if i == 2 || ctx.Err() != nil {
 			return nil, fmt.Errorf("uploading media: %w", err)
 		}
-	} else {
-		api.logger.Warn("Server did not return signedUploadUrl for media message", "messageId", result.MessageID)
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
 	}
-	return result, nil
 }
 
 // ----- status updates --------------------------------------------------------

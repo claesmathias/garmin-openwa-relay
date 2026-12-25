@@ -14,7 +14,7 @@
     <span class="logo" aria-hidden="true"></span>
     <div>
       <h1>Garmin <span class="arrow" aria-label="to and from">↔</span> WhatsApp Relay</h1>
-      <p class="sub" id="version">…</p>
+      <p class="sub"><span id="version">…</span><span id="signed-in" hidden> · <span id="user"></span> <button type="button" class="link" id="logout-btn">Sign out</button></span></p>
     </div>
   </div>
   <div class="top-actions">
@@ -26,6 +26,7 @@
 
 <nav class="tabs" role="tablist">
   <button type="button" role="tab" data-tab="status" aria-selected="true">Status</button>
+  <button type="button" role="tab" data-tab="messages" aria-selected="false">Messages</button>
   <button type="button" role="tab" data-tab="config" aria-selected="false">Config</button>
   <button type="button" role="tab" data-tab="login" aria-selected="false">Garmin login</button>
   <button type="button" role="tab" data-tab="plan" aria-selected="false">Plan</button>
@@ -53,7 +54,7 @@
 
     <article class="card">
       <div class="card-head">
-        <h2>Traffic since the relay started</h2>
+        <h2>Traffic <span id="traffic-since"></span></h2>
         <button type="button" class="btn small" id="clear-fails" hidden>Clear failed</button>
       </div>
       <div class="grid traffic" id="traffic"></div>
@@ -81,6 +82,27 @@
     </article>
   </section>
 
+  <section id="tab-messages" class="tab" hidden>
+    <article class="card">
+      <div class="card-head">
+        <h2>Messages</h2>
+        <div class="row">
+          <label class="inline">Show
+            <select id="msg-filter">
+              <option value="">all</option>
+              <option value="whatsapp">Garmin → WhatsApp</option>
+              <option value="garmin">WhatsApp → Garmin</option>
+              <option value="open">waiting or failed</option>
+            </select>
+          </label>
+          <button type="button" class="btn small danger" id="clear-messages">Delete all</button>
+        </div>
+      </div>
+      <p class="hint" id="messages-hint"></p>
+      <ul class="msglist" id="messages"></ul>
+    </article>
+  </section>
+
   <section id="tab-config" class="tab" hidden>
     <form id="config-form" autocomplete="off" novalidate>
       <p class="hint" id="config-path"></p>
@@ -91,6 +113,35 @@
         <button type="submit" class="btn primary">Save config</button>
       </div>
     </form>
+
+    <article class="card" id="card-backup">
+      <h2>Backup and restore</h2>
+      <div class="grid backup">
+        <form id="backup-form" class="stack" novalidate>
+          <h3>Backup</h3>
+          <p class="hint">Downloads the saved config. With a passphrase the file holds everything, secrets included, encrypted. Without one it is readable and the secrets are left out. Garmin logins are never in it.</p>
+          <label>Passphrase (8 or more characters)
+            <input name="passphrase" type="password" autocomplete="new-password" placeholder="empty = without secrets">
+          </label>
+          <label>Repeat the passphrase
+            <input name="repeat" type="password" autocomplete="new-password">
+          </label>
+          <div class="row"><button type="submit" class="btn primary">Download backup</button></div>
+        </form>
+        <form id="restore-form" class="stack" novalidate>
+          <h3>Restore</h3>
+          <p class="hint">Replaces the whole config with the one in a backup. The current one is kept next to it as a .bak file. A backup without secrets keeps the secrets in place now.</p>
+          <label>Backup file
+            <input name="file" type="file" accept=".json,.yaml,.yml">
+          </label>
+          <label>Passphrase
+            <input name="passphrase" type="password" autocomplete="off" placeholder="only for an encrypted backup">
+          </label>
+          <div class="row"><button type="submit" class="btn">Restore…</button></div>
+        </form>
+      </div>
+      <p id="backup-msg" role="status"></p>
+    </article>
   </section>
 
   <section id="tab-login" class="tab" hidden>
@@ -157,7 +208,7 @@
           </select>
         </label>
       </div>
-      <p class="hint">The latest 300 records at info level or above, newest first. Debug output only goes to the process log.</p>
+      <p class="hint">The latest 300 records at info level or above, newest first, also from before a restart. Debug output only goes to the process log.</p>
       <ul class="loglist full" id="logs"></ul>
     </article>
   </section>

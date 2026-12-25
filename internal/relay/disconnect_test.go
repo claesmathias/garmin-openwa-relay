@@ -12,7 +12,7 @@ const watchDelay = 20 * time.Millisecond
 
 func newTestWatch() (*disconnectWatch, *atomic.Int32) {
 	var alerts atomic.Int32
-	return newDisconnectWatch(watchDelay, func() { alerts.Add(1) }), &alerts
+	return newDisconnectWatch(watchDelay, func() bool { alerts.Add(1); return true }), &alerts
 }
 
 func TestDisconnectWatchAlertsWhenDownTooLong(t *testing.T) {
@@ -22,6 +22,18 @@ func TestDisconnectWatchAlertsWhenDownTooLong(t *testing.T) {
 	assert.Eventually(t, func() bool { return alerts.Load() == 1 }, time.Second, time.Millisecond)
 	time.Sleep(3 * watchDelay)
 	assert.EqualValues(t, 1, alerts.Load(), "one alert per outage")
+}
+
+func TestDisconnectWatchTriesAgainAndWaitsForTheFirstConnection(t *testing.T) {
+	old := alertAgainAfter
+	alertAgainAfter = time.Millisecond
+	t.Cleanup(func() { alertAgainAfter = old })
+	var alerts atomic.Int32
+	w := newDisconnectWatch(watchDelay, func() bool { return alerts.Add(1) == 3 })
+	w.arm()
+	assert.Eventually(t, func() bool { return alerts.Load() == 3 }, time.Second, time.Millisecond)
+	time.Sleep(3 * watchDelay)
+	assert.EqualValues(t, 3, alerts.Load())
 }
 
 func TestDisconnectWatchReconnectCancelsAlert(t *testing.T) {

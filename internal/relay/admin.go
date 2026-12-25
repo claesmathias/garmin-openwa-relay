@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -36,8 +37,9 @@ type Admin struct {
 	path         string // config file
 	version      string
 	password     string
-	auth         bool     // basic auth is on
-	allowedHosts []string // lower-case host names, see AdminConfig.AllowedHosts
+	auth         bool      // the page asks who you are
+	oidc         *oidcAuth // nil without admin.oidc; then password counts
+	allowedHosts []string  // lower-case host names, see AdminConfig.AllowedHosts
 	logs         *LogBuffer
 	log          *slog.Logger
 	started      time.Time
@@ -80,7 +82,7 @@ type pendingLogin struct {
 
 // NewAdmin returns the admin page for the config file at path.
 func NewAdmin(path string, cfg AdminConfig, version string, logs *LogBuffer, log *slog.Logger) *Admin {
-	return &Admin{
+	a := &Admin{
 		path:     path,
 		version:  version,
 		password: cfg.Password,
@@ -105,6 +107,11 @@ func NewAdmin(path string, cfg AdminConfig, version string, logs *LogBuffer, log
 		},
 		plan: newPlanChecker(log),
 	}
+	if cfg.OIDC.enabled() {
+		cfg.OIDC.normalize()
+		a.oidc = newOIDCAuth(cfg.OIDC, log)
+	}
+	return a
 }
 
 // Start listens on listen and serves the page until ctx is cancelled.
@@ -129,7 +136,15 @@ func (a *Admin) Start(ctx context.Context, listen string) error {
 			a.log.Error("Admin server stopped", "error", err)
 		}
 	}()
-	a.log.Info("Admin page listening", "addr", "http://"+ln.Addr().String()+"/", "password", a.auth, "allowed_hosts", a.allowedHosts)
+	a.log.Info("Admin page listening", "addr", "http://"+ln.Addr().String()+"/", "password", a.auth && a.oidc == nil, "oidc", a.oidc != nil, "allowed_hosts", a.allowedHosts)
+	if a.oidc != nil {
+		// Report a wrong issuer now, not at the first sign-in.
+		go func() {
+			if _, err := a.oidc.getProvider(); err != nil {
+				a.log.Warn("The OpenID Connect provider does not answer; trying again at the next sign-in", "issuer", a.oidc.cfg.Issuer, "error", err)
+			}
+		}()
+	}
 	if !a.auth && !IsLoopbackListen(listen) {
 		a.log.Warn("The admin page has no password: make sure a proxy in front of it authenticates every request")
 	}
@@ -243,6 +258,8 @@ func (a *Admin) Handler() http.Handler {
 	mux.HandleFunc("GET /api/logs", a.handleLogs)
 	mux.HandleFunc("GET /api/config", a.handleGetConfig)
 	mux.HandleFunc("PUT /api/config", a.handlePutConfig)
+	mux.HandleFunc("POST /api/config/backup", a.handleBackup)
+	mux.HandleFunc("POST /api/config/restore", a.handleRestore)
 	mux.HandleFunc("POST /api/restart", a.handleRestart)
 	mux.HandleFunc("POST /api/stop", a.handleStop)
 	mux.HandleFunc("POST /api/start", a.handleStart)
@@ -250,14 +267,18 @@ func (a *Admin) Handler() http.Handler {
 	mux.HandleFunc("POST /api/traffic/reset-fails", a.handleResetFails)
 	mux.HandleFunc("POST /api/garmin/login/request", a.handleLoginRequest)
 	mux.HandleFunc("POST /api/garmin/login/confirm", a.handleLoginConfirm)
+	mux.HandleFunc("POST /api/logout", a.handleLogout)
 	mux.HandleFunc("GET /api/plan", a.handlePlan)
 	mux.HandleFunc("POST /api/plan/login/request", a.handlePlanLoginRequest)
 	mux.HandleFunc("POST /api/plan/login/confirm", a.handlePlanLoginConfirm)
 	mux.HandleFunc("POST /api/test-whatsapp", a.handleTestWhatsApp)
+	mux.HandleFunc("POST /api/test-alert", a.handleTestAlert)
+	mux.HandleFunc("GET /api/messages", a.handleMessages)
+	mux.HandleFunc("DELETE /api/messages", a.handleClearMessages)
 	return a.guard(mux)
 }
 
-// guard adds security headers, checks the password and blocks cross-site
+// guard adds security headers, checks the password or sign-in and blocks cross-site
 // writes. Without a password (none set, or admin.disable_auth) the page is
 // only served to loopback host names and admin.allowed_hosts, so a web page
 // cannot reach it through DNS rebinding.
@@ -285,7 +306,22 @@ func (a *Admin) guard(next http.Handler) http.Handler {
 			http.Error(w, fmt.Sprintf("%s (got %q)", msg, hostOnly(r.Host)), http.StatusForbidden)
 			return
 		}
-		if a.auth {
+		switch {
+		case a.oidc != nil:
+			if a.oidc.serve(w, r) {
+				return
+			}
+			// The sign-in pages use the style sheet too.
+			if a.oidc.user(r) == "" && r.URL.Path != "/style.css" {
+				if r.URL.Path == "/" && r.Method == http.MethodGet {
+					h.Set("Cache-Control", "no-store")
+					http.Redirect(w, r, oidcLoginPath, http.StatusFound)
+					return
+				}
+				writeErr(w, http.StatusUnauthorized, "signed out: reload the page to sign in")
+				return
+			}
+		case a.auth:
 			_, pw, ok := r.BasicAuth()
 			got := sha256.Sum256([]byte(pw))
 			if !ok || subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
@@ -387,16 +423,17 @@ type openWAProbe struct {
 }
 
 type adminStatus struct {
-	Version       string         `json:"version"`
-	UptimeSeconds int            `json:"uptime_seconds"`
-	State         string         `json:"state"`
-	Error         string         `json:"error,omitempty"`
+	Version       string `json:"version"`
+	User          string `json:"user,omitempty"` // signed in with OpenID Connect
+	UptimeSeconds int    `json:"uptime_seconds"`
+	State         string `json:"state"`
+	Error         string `json:"error,omitempty"`
 	// RetryInSeconds is when a retrying relay is started again.
-	RetryInSeconds *int `json:"retry_in_seconds,omitempty"`
-	ConfigError   string         `json:"config_error,omitempty"`
-	RestartNeeded bool           `json:"restart_needed"`
-	Relay         *RuntimeStatus `json:"relay,omitempty"`
-	Garmin        struct {
+	RetryInSeconds *int           `json:"retry_in_seconds,omitempty"`
+	ConfigError    string         `json:"config_error,omitempty"`
+	RestartNeeded  bool           `json:"restart_needed"`
+	Relay          *RuntimeStatus `json:"relay,omitempty"`
+	Garmin         struct {
 		Phone        string `json:"phone"`
 		Email        string `json:"email,omitempty"`
 		SessionSaved bool   `json:"session_saved"`
@@ -440,6 +477,7 @@ func (a *Admin) handleStatus(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	st := adminStatus{
 		Version:       a.version,
+		User:          a.signedInUser(r),
 		UptimeSeconds: int(time.Since(a.started).Seconds()),
 		State:         a.state,
 		Error:         a.lastErr,
@@ -648,21 +686,10 @@ var secretFields = []struct {
 }{
 	{"openwa.api_key", func(c *Config) *string { return &c.OpenWA.APIKey }},
 	{"openwa.webhook.secret", func(c *Config) *string { return &c.OpenWA.Webhook.Secret }},
+	{"alerts.ntfy.token", func(c *Config) *string { return &c.Alerts.Ntfy.Token }},
+	{"alerts.email.password", func(c *Config) *string { return &c.Alerts.Email.Password }},
 	{"admin.password", func(c *Config) *string { return &c.Admin.Password }},
-}
-
-// keepHeaderValues fills header values left blank with the stored value of
-// the header of the same name, the way blank secrets keep theirs.
-func keepHeaderValues(next, current []Header) {
-	stored := map[string]string{}
-	for _, h := range current {
-		stored[http.CanonicalHeaderKey(strings.TrimSpace(h.Name))] = h.Value
-	}
-	for i, h := range next {
-		if strings.TrimSpace(h.Value) == "" {
-			next[i].Value = stored[http.CanonicalHeaderKey(strings.TrimSpace(h.Name))]
-		}
-	}
+	{"admin.oidc.client_secret", func(c *Config) *string { return &c.Admin.OIDC.ClientSecret }},
 }
 
 // loadRawConfig reads the config file as written, merged on the defaults but
@@ -696,18 +723,7 @@ func (a *Admin) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
-	set := map[string]bool{}
-	for _, f := range secretFields {
-		p := f.ptr(&cfg)
-		set[f.name] = *p != ""
-		*p = ""
-	}
-	// Header values often carry tokens: send the names only.
-	for _, hs := range [][]Header{cfg.OpenWA.Headers, cfg.OpenWA.Webhook.Headers} {
-		for i := range hs {
-			hs[i].Value = ""
-		}
-	}
+	set := blankSecrets(&cfg)
 	m, err := configToMap(cfg)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "%v", err)
@@ -740,13 +756,17 @@ func (a *Admin) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "%v", err)
 		return
 	}
+	// A blank secret is kept, unless the page asks to remove it.
+	var clear []func(*Config) *string
 	for _, f := range secretFields {
-		if p := f.ptr(&next); *p == "" {
-			*p = *f.ptr(&current)
+		if slices.Contains(r.URL.Query()["clear_secret"], f.name) && *f.ptr(&next) == "" {
+			clear = append(clear, f.ptr)
 		}
 	}
-	keepHeaderValues(next.OpenWA.Headers, current.OpenWA.Headers)
-	keepHeaderValues(next.OpenWA.Webhook.Headers, current.OpenWA.Webhook.Headers)
+	fillSecrets(&next, &current)
+	for _, ptr := range clear {
+		*ptr(&next) = ""
+	}
 
 	// Store phone numbers compact: "+32 474 29 48 11" is written as "+32474294811".
 	next.Garmin.Phone = NormalizePhone(next.Garmin.Phone)
@@ -768,6 +788,13 @@ func (a *Admin) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "writing config: %v", err)
 		return
 	}
+	a.log.Info("Config saved from the admin page", "path", a.path)
+	writeJSON(w, http.StatusOK, a.configSaved(before))
+}
+
+// configSaved notes that the config file was replaced, before being the one it
+// replaced (nil if that could not be read), and returns what to tell the page.
+func (a *Admin) configSaved(before *Config) map[string]any {
 	a.mu.Lock()
 	a.savedAt = time.Now()
 	// Remember the registration that is live now; later saves before a
@@ -780,7 +807,6 @@ func (a *Admin) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		a.oldHook = &live
 	}
 	a.mu.Unlock()
-	a.log.Info("Config saved from the admin page", "path", a.path)
 	resp := map[string]any{"saved": true, "restart_needed": true}
 	// A new garmin.phone needs a Garmin login for that account before the
 	// relay can run with it.
@@ -791,7 +817,7 @@ func (a *Admin) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 			resp["session_phone"] = sp
 		}
 	}
-	writeJSON(w, http.StatusOK, resp)
+	return resp
 }
 
 func roundTrip(cfg Config) (Config, error) {
@@ -1151,4 +1177,32 @@ func (a *Admin) handleTestWhatsApp(w http.ResponseWriter, r *http.Request) {
 	}
 	a.log.Info("Test message sent from the admin page", "chat", chat)
 	writeJSON(w, http.StatusOK, map[string]string{"chat": chat, "message_id": id})
+}
+
+// handleTestAlert sends a test alert over every channel of the saved config,
+// which need not be the running one.
+func (a *Admin) handleTestAlert(w http.ResponseWriter, _ *http.Request) {
+	cfg, err := Load(a.path)
+	if err == nil {
+		err = cfg.Validate()
+	}
+	if err != nil {
+		writeErr(w, http.StatusUnprocessableEntity, "%v", err)
+		return
+	}
+	alerter := NewAlerter(cfg.Alerts, NewOpenWA(cfg.OpenWA, a.log), nil, a.log)
+	if alerter == nil {
+		writeErr(w, http.StatusConflict, "no alert channel is set in the saved config")
+		return
+	}
+	results := alerter.deliver(alerter.channels, "test", "✅ garmin-openwa-relay: this is a test alert.")
+	out := make([]map[string]string, 0, len(results))
+	for _, c := range alerter.channels {
+		r := map[string]string{"channel": c.name()}
+		if err := results[c.name()]; err != nil {
+			r["error"] = err.Error()
+		}
+		out = append(out, r)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": out})
 }

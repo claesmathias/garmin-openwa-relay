@@ -231,7 +231,7 @@ func TestWAVoiceNoteSentToGarminAsOggWithDuration(t *testing.T) {
 	m := g.sentMedia[0]
 	assert.Equal(t, gm.MediaTypeAudioOgg, m.Type)
 	assert.Equal(t, "OggS", string(m.Data[:4]))
-	assert.Equal(t, 1, m.Opts, "the duration is sent with the voice note")
+	assert.Equal(t, 2, m.Opts, "the message IDs and the duration")
 	assert.Empty(t, w.sent)
 }
 

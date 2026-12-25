@@ -2,6 +2,8 @@
 .git
 .claude
 config.yaml
+config.yaml.bak
+garmin-openwa-relay-backup-*
 sessions/
 relay-data/
 openwa-data/

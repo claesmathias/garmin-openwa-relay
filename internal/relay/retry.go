@@ -23,6 +23,9 @@ func Transient(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, gm.ErrConnectionLost) {
+		return true // starting again tells what is wrong, if anything
+	}
 	var owErr *OpenWAError
 	if errors.As(err, &owErr) {
 		return transientStatus(owErr.Status)

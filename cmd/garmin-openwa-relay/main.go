@@ -50,6 +50,10 @@ func main() {
 		cmdPlanLogin()
 	case "plan":
 		cmdPlan()
+	case "backup":
+		cmdBackup()
+	case "restore":
+		cmdRestore()
 	case "run":
 		cmdRun()
 	case "status":
@@ -81,6 +85,8 @@ Commands:
   logout         Remove the saved Garmin session
   plan-login     Log in the plan account (plan.phone) via SMS code, in its own session
   plan           Show the inReach service plan of the plan account
+  backup         Write a backup of the config, with its secrets if you set a passphrase
+  restore        Restore the config from a backup file (-in)
   run            Start the relay (default command)
   status         Check the Garmin session and the OpenWA session/webhook
   test-whatsapp  Send a test message to every mapped WhatsApp chat
@@ -90,6 +96,8 @@ Commands:
 Flags:
   -config <path>   Path to config file (default: config.yaml)
   -to <chatId>     (test-whatsapp) send only to this chat
+  -out <path>      (backup) file to write (default: a dated file next to the config)
+  -in <path>       (restore) backup file to read
   -url <url>       (healthcheck) health URL (default: from openwa.webhook.listen)
 `)
 }
@@ -175,6 +183,72 @@ func cmdInit() {
 	fmt.Printf("Example config written to %s\n", path)
 	fmt.Println("Edit the Garmin phone, the OpenWA URL/API key/session/webhook secret and the mappings, then run:")
 	fmt.Println("  garmin-openwa-relay login")
+}
+
+// backupPassphrase returns RELAY_BACKUP_PASSPHRASE, or asks for one.
+func backupPassphrase(prompt string) string {
+	if p, ok := os.LookupEnv("RELAY_BACKUP_PASSPHRASE"); ok {
+		return p
+	}
+	fmt.Print(prompt)
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Scan()
+	return scanner.Text() // as typed: the admin page does not trim it either
+}
+
+func cmdBackup() {
+	path := flagValue("config", defaultConfig)
+	b, err := relay.BackupConfig(path, backupPassphrase("Passphrase (shown as you type; empty = readable backup without secrets): "))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+	out := flagValue("out", filepath.Join(filepath.Dir(path), b.Filename))
+	f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // never overwrites
+	if err == nil {
+		_, err = f.WriteString(b.Content)
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error writing the backup: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("Backup written to", out)
+	if b.Encrypted {
+		fmt.Println("It holds the secrets, encrypted. Without the passphrase it cannot be restored.")
+	} else {
+		fmt.Println("Secrets are left out: restoring it needs a config with the secrets in place.")
+	}
+}
+
+func cmdRestore() {
+	path := flagValue("config", defaultConfig)
+	in := flagValue("in", "")
+	if in == "" {
+		fmt.Fprintln(os.Stderr, "Name the backup file: garmin-openwa-relay restore -in <path>")
+		os.Exit(1)
+	}
+	data, err := os.ReadFile(in)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+	pass := ""
+	if relay.BackupEncrypted(data) {
+		pass = backupPassphrase("Passphrase of the backup (shown as you type): ")
+	}
+	previous, err := relay.RestoreConfig(path, data, pass)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("Config restored to", path)
+	if previous != "" {
+		fmt.Println("The config it replaced is kept as", previous)
+	}
+	fmt.Println("Restart the relay to apply it. On a new machine, run 'garmin-openwa-relay login' first.")
 }
 
 func cmdLogin() {
@@ -435,6 +509,12 @@ func cmdTestWhatsApp() {
 func cmdRun() {
 	path := flagValue("config", defaultConfig)
 	cfg := loadConfig(false)
+	if cfg.Admin.Listen != "" {
+		// The Logs tab shows the records from before a restart too.
+		if err := recentLogs.Persist(filepath.Join(sessionDir(cfg), "recent_logs.jsonl")); err != nil {
+			slog.Warn("Could not keep the logs for the admin page on disk", "error", err)
+		}
+	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -448,6 +528,9 @@ func cmdRun() {
 			os.Exit(1)
 		}
 		if err := runRelay(ctx, cfg, nil); err != nil {
+			if ctx.Err() == nil {
+				relay.ReportFailure(cfg, err, slog.Default())
+			}
 			fmt.Fprintf(os.Stderr, "%v\n", err)
 			os.Exit(1)
 		}
@@ -473,6 +556,7 @@ func cmdRun() {
 		startedAt := time.Now()
 		runCtx, stopRun := context.WithCancel(ctx)
 		done := make(chan error, 1)
+		var used *relay.Config // set before done, once the config is valid
 		go func() {
 			cfg, err := relay.Load(path)
 			if err == nil {
@@ -482,6 +566,7 @@ func cmdRun() {
 				done <- fmt.Errorf("config: %w", err)
 				return
 			}
+			used = cfg
 			done <- runRelay(runCtx, cfg, admin)
 		}()
 
@@ -507,6 +592,7 @@ func cmdRun() {
 			slog.Info("Restarting the relay")
 			continue
 		}
+		reported := paused || err == nil || used == nil || relay.ReportFailure(used, err, slog.Default())
 		if !paused && relay.Transient(err) {
 			// A relay that ran a while before failing starts the count over.
 			if time.Since(startedAt) > retryResetAfter {
@@ -537,10 +623,20 @@ func cmdRun() {
 			slog.Warn("Relay stopped; restart it from the admin page")
 			admin.SetStopped(nil)
 		}
-		select {
-		case <-ctx.Done():
-		case <-admin.RestartRequested():
-			slog.Info("Starting the relay")
+		for waiting := true; waiting; {
+			var again <-chan time.Time // tries an alert that did not go out again
+			if !reported {
+				again = time.After(time.Minute)
+			}
+			select {
+			case <-ctx.Done():
+				waiting = false
+			case <-admin.RestartRequested():
+				slog.Info("Starting the relay")
+				waiting = false
+			case <-again:
+				reported = relay.ReportFailure(used, err, slog.Default())
+			}
 		}
 	}
 	log.Info().Msg("Shutdown complete")
@@ -582,9 +678,6 @@ func runRelay(ctx context.Context, cfg *relay.Config, admin *relay.Admin) error 
 		return fmt.Errorf("creating relay: %w", err)
 	}
 	if err := r.Resume(ctx); err != nil {
-		if relay.Transient(err) {
-			return fmt.Errorf("refreshing the Garmin session: %w", err)
-		}
 		return fmt.Errorf("loading Garmin session: %w\n\nRun 'garmin-openwa-relay login' (or log in on the admin page) to authenticate", err)
 	}
 

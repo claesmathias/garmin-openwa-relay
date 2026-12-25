@@ -2,6 +2,45 @@
 
 All notable changes to this project. Versions follow [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Backup and restore of the config, on the *Config* tab and with the `backup` and `restore`
+  commands. With a passphrase the backup is encrypted and holds everything, secrets included;
+  without one it is readable and the secrets are left out. A backup is checked before it
+  replaces the config, and the replaced config is kept as `config.yaml.bak`.
+
+- Admin page: sign in with an OpenID Connect provider (Authelia, Authentik, Keycloak, Google,
+  …) instead of the password, with a list of who may use the page (`admin.oidc`).
+
+- Garmin messages that came in while the relay was not connected are forwarded afterwards,
+  up to `forwarding.catch_up_hours` (24) back.
+- A delivery that fails because WhatsApp or Garmin can't be reached is kept on disk and tried
+  again for up to `forwarding.retry_hours` (24), instead of being dropped.
+- A WhatsApp message gets a ✅ reaction once Garmin reports it delivered, or a ❌ and a
+  notice when Garmin could not deliver it (`forwarding.delivery_status`).
+- WhatsApp commands `/last`, `/status` and `/help`, answered by the relay
+  (`forwarding.commands`). A message of only a slash and a word no longer goes to Garmin.
+- Admin page: a *Messages* tab with the recent messages and their status. The messages are
+  stored for `history.days` (7) days, text and positions included; set 0 to keep none.
+- Admin page: the traffic counters and the logs survive a restart, like the messages. The
+  latest 300 log records are in `recent_logs.jsonl` in the session directory.
+- Alerts by ntfy, webhook and email besides WhatsApp, with a *Send test alert* button. New
+  alerts: WhatsApp disconnected, a Garmin message given up on, the relay not able to run.
+
+### Fixed
+
+- Lost Garmin connections are noticed: only the first connection was reported, so an outage
+  did not show on the admin page or `/healthz` and sent no alert. When reconnecting failed for
+  15 minutes the relay stayed up without relaying anything; now it keeps trying.
+- While Garmin can't be reached the relay starts and runs all the same, so that messages from
+  WhatsApp are taken and kept.
+- A photo or voice note whose upload to Garmin fails is tried again, and no longer reported as
+  sent when Garmin gives no address to upload it to.
+- Docker image: `plan` and `plan-login` work as `docker compose run --rm relay plan`, like the
+  other commands.
+
 ## [0.6.4] - 2026-12-21
 
 ### Fixed

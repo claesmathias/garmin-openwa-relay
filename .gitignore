@@ -5,6 +5,8 @@ dist/
 
 # Config & sessions (may contain secrets)
 config.yaml
+config.yaml.bak
+garmin-openwa-relay-backup-*
 sessions/
 
 # IDE

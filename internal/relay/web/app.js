@@ -33,8 +33,17 @@ async function api(method, path, body) {
   const res = await fetch(path, opts);
   let data = null;
   try { data = await res.json(); } catch { /* empty body */ }
-  if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
+  if (res.status === 401 && data) signedOut();
+  if (!res.ok) throw Object.assign(new Error((data && data.error) || `HTTP ${res.status}`), { status: res.status });
   return data;
+}
+
+// signedOut offers to sign in again after an OpenID Connect session ended. It
+// does not leave the page by itself: there may be unsaved changes on it.
+function signedOut() {
+  $("#banners").replaceChildren(h("div", { class: "banner bad" },
+    h("p", {}, "You are signed out. Signing in again reloads the page; unsaved changes are lost."),
+    h("a", { class: "btn small", href: "/oidc/login" }, "Sign in")));
 }
 
 let toastTimer;
@@ -84,6 +93,7 @@ function showTab(name) {
   if (name === "config" && !configLoaded) loadConfig();
   if (name === "logs") loadLogs();
   if (name === "plan") loadPlan(false);
+  if (name === "messages") loadMessages();
 }
 
 document.addEventListener("click", (e) => {
@@ -154,6 +164,9 @@ function digits(s) { return String(s || "").replace(/\D/g, ""); }
 function renderStatus(st) {
   lastStatus = st;
   $("#version").textContent = `garmin-openwa-relay ${st.version} · up ${duration(st.uptime_seconds)}`;
+
+  $("#signed-in").hidden = !st.user;
+  $("#user").textContent = st.user || "";
 
   const pill = $("#state-pill");
   const relay = st.relay;
@@ -240,9 +253,13 @@ function renderStatus(st) {
     h("span", { class: "value" }, t ? n : "—"),
     h("span", { class: "meta" }, t ? "Last: " + ago(last) : "Relay not running"),
     t && fails ? h("span", { class: "meta bad" }, `${fails} failed`) : null);
+  $("#traffic-since").textContent = t ? "since " + fmtTime(t.since) : "";
   $("#traffic").replaceChildren(
     stat("Garmin → WhatsApp", t && t.garmin_to_whatsapp, t && t.garmin_to_whatsapp_failed, t && t.last_garmin_to_whatsapp),
     stat("WhatsApp → Garmin", t && t.whatsapp_to_garmin, t && t.whatsapp_to_garmin_failed, t && t.last_whatsapp_to_garmin));
+  if (relay && relay.waiting) $("#traffic").append(h("div", { class: "stat" },
+    h("span", { class: "label" }, "Waiting"), h("span", { class: "value" }, relay.waiting),
+    h("span", { class: "meta" }, "Tried again until the other side can be reached")));
   $("#clear-fails").hidden = !(t && (t.garmin_to_whatsapp_failed || t.whatsapp_to_garmin_failed));
 
   // Chats
@@ -276,12 +293,13 @@ async function refreshStatus(force) {
     renderStatus(await api("GET", "/api/status" + (force ? "?refresh=1" : "")));
   } catch (e) {
     $("#state-pill").className = "pill bad";
-    $("#state-pill").textContent = "Admin page unreachable";
+    $("#state-pill").textContent = e.status === 401 ? "Signed out" : "Admin page unreachable";
   }
   try {
     const logs = await api("GET", "/api/logs");
     renderRecentProblems(logs);
     if (!$("#tab-logs").hidden) renderLogs(logs);
+    if (!$("#tab-messages").hidden) await loadMessages();
   } catch { /* shown by the status pill */ }
 }
 
@@ -309,6 +327,63 @@ async function loadLogs() {
 }
 $("#log-level").addEventListener("change", loadLogs);
 
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+const MSG_STATUS = {
+  waiting: ["warn", "Waiting"], sent: ["", "Sent"], delivered: ["ok", "Delivered"],
+  read: ["ok", "Read"], failed: ["bad", "Failed"], dropped: ["bad", "Not forwarded"],
+};
+
+function messageItem(m) {
+  const [level, label] = MSG_STATUS[m.status] || ["", m.status];
+  const who = m.name && m.name !== m.garmin ? m.name : "";
+  const garmin = h("span", { class: "mono" }, m.garmin || "unknown sender");
+  const chat = m.chat ? h("span", { class: "mono" }, m.chat) : "no chat configured for this sender";
+  return h("li", {},
+    h("div", { class: "msghead" },
+      h("span", {}, who ? h("strong", {}, who + " ") : null,
+        ...(m.to === "whatsapp" ? [garmin, " → ", chat] : [chat, " → ", garmin])),
+      h("span", { class: "pill " + level }, label)),
+    h("p", { class: "msgtext" }, m.kind ? h("em", {}, `[${m.kind}] `) : null, m.text || ""),
+    m.error ? h("p", { class: "msgerr" }, m.error) : null,
+    h("p", { class: "msgtime" }, fmtTime(m.time), m.sent_at && new Date(m.time) - new Date(m.sent_at) > 120000 ? `, written ${fmtTime(m.sent_at)}` : ""));
+}
+
+let messagesShown = "";
+
+async function loadMessages() {
+  let data;
+  try { data = await api("GET", "/api/messages"); } catch (e) { toast(e.message); return; }
+  const filter = $("#msg-filter").value;
+  // Redraw only on a change: it would drop a text selection.
+  const now = filter + JSON.stringify(data);
+  if (now === messagesShown) return;
+  messagesShown = now;
+  $("#messages-hint").textContent = data.days > 0
+    ? `Messages of the last ${data.days} days, newest first, at most 1000. They are stored on the relay with their text and positions; the number of days is on the Config tab (0 keeps none).`
+    : "No history is kept (History on the Config tab is 0 days).";
+  $("#clear-messages").hidden = !data.messages.length;
+  const list = data.messages.filter((m) => !filter || m.to === filter || (filter === "open" && ["waiting", "failed", "dropped"].includes(m.status)));
+  $("#messages").replaceChildren(...(list.length ? list.map(messageItem) : [h("li", { class: "empty" }, "No messages.")]));
+}
+$("#msg-filter").addEventListener("change", loadMessages);
+
+$("#clear-messages").addEventListener("click", async (e) => {
+  if (!confirm("Delete the whole message history on this page? Messages that wait for delivery are still delivered, and nothing is deleted in WhatsApp or Garmin.")) return;
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try {
+    await api("DELETE", "/api/messages");
+    await loadMessages();
+  } catch (err) {
+    toast("Could not delete: " + err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 async function sendTest(chat, btn) {
   btn.disabled = true;
   try {
@@ -335,6 +410,14 @@ async function restart() {
   }
 }
 $("#restart-btn").addEventListener("click", restart);
+
+$("#logout-btn").addEventListener("click", async () => {
+  try {
+    location.href = (await api("POST", "/api/logout")).next;
+  } catch (e) {
+    toast("Sign out failed: " + e.message);
+  }
+});
 
 async function stopRelay() {
   if (!confirm("Stop the relay? Garmin and WhatsApp messages are not relayed until you start it again. The admin page keeps running.")) return;
@@ -436,7 +519,7 @@ const SECTIONS = [
     { key: "listen", label: "Listen address", help: "e.g. :8090" },
     { key: "path", label: "Path" },
     { key: "url", label: "URL OpenWA posts to", help: "e.g. http://relay:8090/webhooks/openwa" },
-    { key: "secret", label: "Signing secret", kind: "secret", help: "16+ characters." },
+    { key: "secret", label: "Signing secret", kind: "secret", required: true, help: "16+ characters." },
     { key: "register", label: "Register the webhook in OpenWA at start", kind: "bool" },
   ], lists: [headerList(
     "Sent by OpenWA with each delivery to the relay, e.g. when the relay is behind a proxy that wants a token. Set when the relay registers the webhook. Values are never shown: leave one blank to keep it.",
@@ -464,11 +547,33 @@ const SECTIONS = [
     { key: "forward_location", label: "Forward locations", kind: "bool" },
     { key: "prefix_sender_name", label: "Prefix group messages with the sender's name", kind: "bool" },
     { key: "mark_satellite", label: "Mark satellite messages with 🛰️", kind: "bool" },
+    { key: "delivery_status", label: "React with ✅ in WhatsApp once Garmin reports a message delivered", kind: "bool" },
+    { key: "commands", label: "Answer /last, /status and /help in WhatsApp", kind: "bool" },
+    { key: "catch_up_hours", label: "Catch up on missed messages (hours)", kind: "number", help: "Garmin messages that came in while the relay was not connected are forwarded if they are no older than this. 0 = off." },
+    { key: "retry_hours", label: "Retry deliveries (hours)", kind: "number", help: "How long to keep trying while WhatsApp or Garmin can't be reached. 0 = off." },
     { key: "reply_window_days", label: "Reply window (days)", kind: "number", help: "How long a forwarded message can be quoted to reply." },
   ] },
-  { title: "Alerts", key: "alerts", fields: [
-    { key: "whatsapp", label: "Alert chat", help: "Gets a message when Garmin disconnects or the session expires. Empty disables alerts." },
-    { key: "cooldown_minutes", label: "Cooldown (minutes)", kind: "number" },
+  { title: "Message history", key: "history", fields: [
+    { key: "days", label: "Keep messages (days)", kind: "number", help: "For the Messages tab. Stored in the Garmin session directory, text and positions included. 0 keeps none and deletes what is there." },
+  ] },
+  { title: "Alerts", key: "alerts", help: "Sent when Garmin or WhatsApp stays disconnected, a message is given up on, or the relay can't run. Alerts go to every channel you set here: WhatsApp and those below. Use at least one besides WhatsApp, which can't tell you that WhatsApp is down.", fields: [
+    { key: "whatsapp", label: "WhatsApp chat", help: "Empty = no alerts in WhatsApp." },
+    { key: "cooldown_minutes", label: "Cooldown (minutes)", kind: "number", help: "The least time between two alerts of the same kind." },
+  ], extra: () => h("div", { class: "row addrow" }, h("button", { type: "button", class: "btn small", onclick: testAlert }, "Send test alert"), h("span", { class: "hint" }, "Uses the saved config, on every channel.")) },
+  { title: "Alerts by ntfy", key: "alerts.ntfy", fields: [
+    { key: "url", label: "Topic URL", help: "e.g. https://ntfy.sh/my-secret-topic. Anyone who knows the topic can read it: pick one that can't be guessed." },
+    { key: "token", label: "Access token", kind: "secret", help: "Only for a protected topic." },
+  ] },
+  { title: "Alerts by webhook", key: "alerts.webhook", fields: [
+    { key: "url", label: "URL", help: "Gets a POST with JSON: type, message and time." },
+  ], lists: [headerList("Sent with each alert. Values are never shown: leave one blank to keep it.", AUTH_HEADERS)] },
+  { title: "Alerts by email", key: "alerts.email", fields: [
+    { key: "host", label: "SMTP server", help: "Empty = no email." },
+    { key: "port", label: "Port", kind: "number", help: "465 = TLS; others use STARTTLS when the server offers it." },
+    { key: "username", label: "User name" },
+    { key: "password", label: "Password", kind: "secret" },
+    { key: "from", label: "From", help: "Empty = the user name." },
+    { key: "to", label: "To", kind: "csv", keepCase: true, placeholder: "Add an email address and press Enter" },
   ] },
   { title: "Logging", key: "log", fields: [
     { key: "level", label: "Level", kind: "select", options: ["trace", "debug", "info", "warn", "error"], def: "info", help: "Applies after the process restarts." },
@@ -476,9 +581,16 @@ const SECTIONS = [
   ] },
   { title: "Admin page", key: "admin", fields: [
     { key: "listen", label: "Listen address", help: "Applies after the process restarts. Empty turns this page off." },
-    { key: "password", label: "Password", kind: "secret", help: "HTTP basic auth, any user name. Required unless the address is loopback or auth is off. Applies after the process restarts." },
+    { key: "password", label: "Password", kind: "secret", help: "HTTP basic auth, any user name. Required unless the address is loopback, auth is off or OpenID Connect is used (which replaces it). Applies after the process restarts." },
     { key: "disable_auth", label: "Turn off basic auth (a proxy in front authenticates)", kind: "bool" },
     { key: "allowed_hosts", label: "Allowed host names", kind: "csv", help: "Host names you open this page with, e.g. relay.example.com. Type one and press Enter; click × to remove. Required without a password unless the address is loopback; localhost always works." },
+  ] },
+  { title: "Admin page sign-in (OpenID Connect)", key: "admin.oidc", fields: [
+    { key: "issuer", label: "Issuer URL", help: "e.g. https://auth.example.com. Signs you in through this provider instead of with the password. Empty turns it off. These settings apply after the process restarts." },
+    { key: "client_id", label: "Client ID" },
+    { key: "client_secret", label: "Client secret", kind: "secret", help: "Empty for a public client." },
+    { key: "redirect_url", label: "Redirect URL", help: "This page's address + /oidc/callback, e.g. https://relay.example.com/oidc/callback. Register the same one at the provider." },
+    { key: "allowed_users", label: "Allowed users", kind: "csv", keepCase: true, placeholder: "Add an email address and press Enter", help: "Verified email addresses, or user IDs (the sub claim). * lets in everyone the provider lets use this client." },
   ] },
 ];
 
@@ -507,8 +619,15 @@ function fieldInput(sectionKey, f, value) {
   } else if (f.kind === "secret") {
     const set = secretsSet[name];
     input = h("input", { type: "password", name, autocomplete: "new-password", placeholder: set ? "•••••••• (unchanged)" : "not set" });
+    if (set && !f.required) {
+      const remove = h("input", { type: "checkbox", "data-clear": name });
+      remove.addEventListener("change", () => { input.disabled = remove.checked; if (remove.checked) input.value = ""; });
+      return h("div", { class: "field" },
+        h("label", {}, f.label, input, f.help ? h("span", { class: "help" }, f.help) : null),
+        h("label", { class: "check small" }, remove, "Remove the stored one"));
+    }
   } else if (f.kind === "csv") {
-    return h("div", { class: "field" }, h("span", { class: "flabel" }, f.label), chipInput(name, value, f.placeholder), f.help ? h("span", { class: "help" }, f.help) : null);
+    return h("div", { class: "field" }, h("span", { class: "flabel" }, f.label), chipInput(name, value, f.placeholder, f.keepCase), f.help ? h("span", { class: "help" }, f.help) : null);
   } else if (f.kind === "phone") {
     input = h("input", { type: "tel", name, value: value ?? "", placeholder: "+32470123456", autocomplete: "off", spellcheck: "false" });
   } else {
@@ -519,7 +638,7 @@ function fieldInput(sectionKey, f, value) {
 
 // chipInput edits a list of strings as removable chips. The list is kept,
 // comma-separated, in a hidden input named name, which collectConfig reads.
-function chipInput(name, value, placeholder) {
+function chipInput(name, value, placeholder, keepCase) {
   const items = (Array.isArray(value) ? value : String(value ?? "").split(",")).map((x) => String(x).trim()).filter(Boolean);
   const hidden = h("input", { type: "hidden", name });
   const box = h("div", { class: "chips" });
@@ -535,7 +654,7 @@ function chipInput(name, value, placeholder) {
   const add = () => {
     let changed = false;
     for (const part of entry.value.split(/[\s,]+/)) {
-      const v = part.trim().toLowerCase();
+      const v = keepCase ? part.trim() : part.trim().toLowerCase();
       if (v && !items.includes(v)) { items.push(v); changed = true; }
     }
     entry.value = "";
@@ -611,11 +730,27 @@ function renderConfig(cfg) {
     }
     const obj = getPath(cfg, s.key) || {};
     out.push(h("fieldset", {}, h("legend", {}, s.title),
+      s.help ? h("p", { class: "hint" }, s.help) : null,
       h("div", { class: "fields" }, ...s.fields.map((f) => fieldInput(s.key, f, obj[f.key]))),
       ...(s.lists || []).map((l) => h("div", { class: "sublist" }, h("h3", {}, l.title),
-        ...listEditor({ ...l, addLabel: "Add header" }, s.key + "." + l.key, obj[l.key])))));
+        ...listEditor({ ...l, addLabel: "Add header" }, s.key + "." + l.key, obj[l.key]))),
+      s.extra ? s.extra() : null));
   }
   $("#config-sections").replaceChildren(...out);
+}
+
+async function testAlert(e) {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try {
+    const { results } = await api("POST", "/api/test-alert");
+    const bad = results.filter((r) => r.error);
+    configMsg(bad.length ? "Test alert: " + results.map((r) => `${r.channel}: ${r.error || "sent"}`).join("; ") : "Test alert sent: " + results.map((r) => r.channel).join(", ") + ".", bad.length ? "bad" : "ok");
+  } catch (err) {
+    configMsg("Test alert: " + err.message, "bad");
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 function collectList(path) {
@@ -705,6 +840,12 @@ async function loadConfig() {
 }
 $("#config-reload").addEventListener("click", loadConfig);
 
+function savedMsg(done, res) {
+  return res && res.login_needed
+    ? `${done} The Garmin session is for ${res.session_phone}: log in with the new phone number on the Garmin login tab (the relay restarts by itself).`
+    : `${done} Restart the relay to apply it.`;
+}
+
 $("#config-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const errs = configErrors();
@@ -717,15 +858,80 @@ $("#config-form").addEventListener("submit", async (e) => {
   btn.disabled = true;
   configMsg("Saving…");
   try {
-    const res = await api("PUT", "/api/config", collectConfig());
-    const msg = res && res.login_needed
-      ? `Saved. The Garmin session is for ${res.session_phone}: log in with the new phone number on the Garmin login tab (the relay restarts by itself).`
-      : "Saved. Restart the relay to apply it.";
+    const clear = [...document.querySelectorAll("[data-clear]:checked")].map((el) => "clear_secret=" + encodeURIComponent(el.dataset.clear));
+    const res = await api("PUT", "/api/config" + (clear.length ? "?" + clear.join("&") : ""), collectConfig());
+    const msg = savedMsg("Saved.", res);
     await loadConfig();
     configMsg(msg, res && res.login_needed ? "warn" : "ok");
     refreshStatus(true);
   } catch (err) {
     configMsg(err.message, "bad");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Backup and restore
+// ---------------------------------------------------------------------------
+
+function backupMsg(text, cls) {
+  const m = $("#backup-msg");
+  m.className = cls || "";
+  m.textContent = text;
+}
+
+$("#backup-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const form = e.target;
+  const passphrase = form.passphrase.value;
+  if (passphrase !== form.repeat.value) {
+    backupMsg("The two passphrases differ.", "bad");
+    form.repeat.focus();
+    return;
+  }
+  const btn = e.submitter;
+  btn.disabled = true;
+  backupMsg("Making the backup…");
+  try {
+    const res = await api("POST", "/api/config/backup", { passphrase });
+    const url = URL.createObjectURL(new Blob([res.content], { type: "application/octet-stream" }));
+    const a = h("a", { href: url, download: res.filename, hidden: true });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    form.reset();
+    backupMsg(res.encrypted
+      ? `${res.filename}: keep the passphrase, the backup cannot be opened without it.`
+      : `${res.filename}: the secrets are left out.`, "ok");
+  } catch (err) {
+    backupMsg(err.message, "bad");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("#restore-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const form = e.target;
+  const file = form.file.files[0];
+  if (!file) {
+    backupMsg("Choose a backup file first.", "bad");
+    return;
+  }
+  if (!confirm(`Replace the whole config with the one in ${file.name}?\n\nUnsaved changes on this tab are lost. The current config is kept as a .bak file.`)) return;
+  const btn = e.submitter;
+  btn.disabled = true;
+  backupMsg("Restoring…");
+  try {
+    const res = await api("POST", "/api/config/restore", { content: await file.text(), passphrase: form.passphrase.value });
+    form.reset();
+    await loadConfig();
+    backupMsg(savedMsg("Restored.", res) + " Admin page and logging settings apply when the process restarts.", res.login_needed ? "warn" : "ok");
+    refreshStatus(true);
+  } catch (err) {
+    backupMsg(err.message, "bad");
   } finally {
     btn.disabled = false;
   }
@@ -911,6 +1117,6 @@ $("#plan-otp-restart").addEventListener("click", () => {
 // ---------------------------------------------------------------------------
 
 const initial = location.hash.slice(1);
-showTab(["status", "config", "login", "plan", "logs"].includes(initial) ? initial : "status");
+showTab(["status", "messages", "config", "login", "plan", "logs"].includes(initial) ? initial : "status");
 refreshStatus(true);
 setInterval(() => { if (!document.hidden) refreshStatus(false); }, 5000);

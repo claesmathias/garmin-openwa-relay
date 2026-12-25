@@ -94,16 +94,45 @@ forwarding:
   prefix_sender_name: true
   # Start messages that were sent over satellite (not over the internet) with 🛰️.
   mark_satellite: true
+  # Forward Garmin messages that came in while the relay was not connected, up
+  # to this many hours back. 0 = off.
+  catch_up_hours: 24
+  # Keep trying a delivery while WhatsApp or Garmin can't be reached. 0 = off.
+  retry_hours: 24
+  # React with a ✅ to a WhatsApp message once the inReach user has it.
+  delivery_status: true
+  # Answer /last (last known position), /status and /help in the chats above.
+  commands: true
+
+# Messages shown on the admin page. They are stored, text and positions included,
+# in history.json in garmin.session_dir. 0 = keep none.
+history:
+  days: 7
 
 log:
   # level: trace | debug | info | warn | error
   level: "info"
   pretty: true
 
-# Optional: WhatsApp alerts for operational issues (Garmin disconnected, session expired).
+# Optional: alerts when Garmin or WhatsApp stays disconnected, a message is given
+# up on or the relay can't run. They go to every channel set here; have one besides
+# WhatsApp, which can't tell you that WhatsApp is down.
 # alerts:
 #   whatsapp: "4791234567@c.us"
 #   cooldown_minutes: 30
+#   ntfy:
+#     # Anyone who knows the topic can read it: pick one that can't be guessed.
+#     url: "https://ntfy.sh/my-secret-topic"
+#     token: ""
+#   # Gets a JSON POST: {"type": "...", "message": "...", "time": "..."}
+#   webhook:
+#     url: "https://example.com/hook"
+#   email:
+#     host: "smtp.example.com"
+#     port: 587
+#     username: "me@example.com"
+#     password: "..."
+#     to: ["me@example.com"]
 
 # Optional: web admin page with connection status, config editor, Garmin login
 # and test messages. Off while listen is empty. In Docker use ":8091" and publish
@@ -112,3 +141,17 @@ log:
 #   listen: "127.0.0.1:8091"
 #   # HTTP basic auth password (any user name); required unless listen is loopback.
 #   password: "replace-with-a-long-password"
+#   # Behind a proxy that authenticates (Cloudflare Access, Authelia, ...): turn basic
+#   # auth off and list the host names you open the page with.
+#   # disable_auth: true
+#   # allowed_hosts: ["relay.example.com"]
+#   # Sign in with an OpenID Connect provider (Authelia, Authentik, Keycloak, Google, ...)
+#   # instead of the password.
+#   # oidc:
+#   #   issuer: "https://auth.example.com"
+#   #   client_id: "garmin-openwa-relay"
+#   #   client_secret: "..."
+#   #   # The page's address + /oidc/callback, as registered at the provider.
+#   #   redirect_url: "https://relay.example.com/oidc/callback"
+#   #   # Verified email addresses or user IDs; "*" = everyone the provider lets in.
+#   #   allowed_users: ["you@example.com"]
