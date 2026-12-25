@@ -36,8 +36,9 @@ type Admin struct {
 	path         string // config file
 	version      string
 	password     string
-	auth         bool     // basic auth is on
-	allowedHosts []string // lower-case host names, see AdminConfig.AllowedHosts
+	auth         bool      // the page asks who you are
+	oidc         *oidcAuth // nil without admin.oidc; then password counts
+	allowedHosts []string  // lower-case host names, see AdminConfig.AllowedHosts
 	logs         *LogBuffer
 	log          *slog.Logger
 	started      time.Time
@@ -80,7 +81,7 @@ type pendingLogin struct {
 
 // NewAdmin returns the admin page for the config file at path.
 func NewAdmin(path string, cfg AdminConfig, version string, logs *LogBuffer, log *slog.Logger) *Admin {
-	return &Admin{
+	a := &Admin{
 		path:     path,
 		version:  version,
 		password: cfg.Password,
@@ -105,6 +106,11 @@ func NewAdmin(path string, cfg AdminConfig, version string, logs *LogBuffer, log
 		},
 		plan: newPlanChecker(log),
 	}
+	if cfg.OIDC.enabled() {
+		cfg.OIDC.normalize()
+		a.oidc = newOIDCAuth(cfg.OIDC, log)
+	}
+	return a
 }
 
 // Start listens on listen and serves the page until ctx is cancelled.
@@ -129,7 +135,15 @@ func (a *Admin) Start(ctx context.Context, listen string) error {
 			a.log.Error("Admin server stopped", "error", err)
 		}
 	}()
-	a.log.Info("Admin page listening", "addr", "http://"+ln.Addr().String()+"/", "password", a.auth, "allowed_hosts", a.allowedHosts)
+	a.log.Info("Admin page listening", "addr", "http://"+ln.Addr().String()+"/", "password", a.auth && a.oidc == nil, "oidc", a.oidc != nil, "allowed_hosts", a.allowedHosts)
+	if a.oidc != nil {
+		// Report a wrong issuer now, not at the first sign-in.
+		go func() {
+			if _, err := a.oidc.getProvider(); err != nil {
+				a.log.Warn("The OpenID Connect provider does not answer; trying again at the next sign-in", "issuer", a.oidc.cfg.Issuer, "error", err)
+			}
+		}()
+	}
 	if !a.auth && !IsLoopbackListen(listen) {
 		a.log.Warn("The admin page has no password: make sure a proxy in front of it authenticates every request")
 	}
@@ -252,6 +266,7 @@ func (a *Admin) Handler() http.Handler {
 	mux.HandleFunc("POST /api/traffic/reset-fails", a.handleResetFails)
 	mux.HandleFunc("POST /api/garmin/login/request", a.handleLoginRequest)
 	mux.HandleFunc("POST /api/garmin/login/confirm", a.handleLoginConfirm)
+	mux.HandleFunc("POST /api/logout", a.handleLogout)
 	mux.HandleFunc("GET /api/plan", a.handlePlan)
 	mux.HandleFunc("POST /api/plan/login/request", a.handlePlanLoginRequest)
 	mux.HandleFunc("POST /api/plan/login/confirm", a.handlePlanLoginConfirm)
@@ -259,7 +274,7 @@ func (a *Admin) Handler() http.Handler {
 	return a.guard(mux)
 }
 
-// guard adds security headers, checks the password and blocks cross-site
+// guard adds security headers, checks the password or sign-in and blocks cross-site
 // writes. Without a password (none set, or admin.disable_auth) the page is
 // only served to loopback host names and admin.allowed_hosts, so a web page
 // cannot reach it through DNS rebinding.
@@ -287,7 +302,22 @@ func (a *Admin) guard(next http.Handler) http.Handler {
 			http.Error(w, fmt.Sprintf("%s (got %q)", msg, hostOnly(r.Host)), http.StatusForbidden)
 			return
 		}
-		if a.auth {
+		switch {
+		case a.oidc != nil:
+			if a.oidc.serve(w, r) {
+				return
+			}
+			// The sign-in pages use the style sheet too.
+			if a.oidc.user(r) == "" && r.URL.Path != "/style.css" {
+				if r.URL.Path == "/" && r.Method == http.MethodGet {
+					h.Set("Cache-Control", "no-store")
+					http.Redirect(w, r, oidcLoginPath, http.StatusFound)
+					return
+				}
+				writeErr(w, http.StatusUnauthorized, "signed out: reload the page to sign in")
+				return
+			}
+		case a.auth:
 			_, pw, ok := r.BasicAuth()
 			got := sha256.Sum256([]byte(pw))
 			if !ok || subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
@@ -389,16 +419,17 @@ type openWAProbe struct {
 }
 
 type adminStatus struct {
-	Version       string         `json:"version"`
-	UptimeSeconds int            `json:"uptime_seconds"`
-	State         string         `json:"state"`
-	Error         string         `json:"error,omitempty"`
+	Version       string `json:"version"`
+	User          string `json:"user,omitempty"` // signed in with OpenID Connect
+	UptimeSeconds int    `json:"uptime_seconds"`
+	State         string `json:"state"`
+	Error         string `json:"error,omitempty"`
 	// RetryInSeconds is when a retrying relay is started again.
-	RetryInSeconds *int `json:"retry_in_seconds,omitempty"`
-	ConfigError   string         `json:"config_error,omitempty"`
-	RestartNeeded bool           `json:"restart_needed"`
-	Relay         *RuntimeStatus `json:"relay,omitempty"`
-	Garmin        struct {
+	RetryInSeconds *int           `json:"retry_in_seconds,omitempty"`
+	ConfigError    string         `json:"config_error,omitempty"`
+	RestartNeeded  bool           `json:"restart_needed"`
+	Relay          *RuntimeStatus `json:"relay,omitempty"`
+	Garmin         struct {
 		Phone        string `json:"phone"`
 		Email        string `json:"email,omitempty"`
 		SessionSaved bool   `json:"session_saved"`
@@ -442,6 +473,7 @@ func (a *Admin) handleStatus(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	st := adminStatus{
 		Version:       a.version,
+		User:          a.signedInUser(r),
 		UptimeSeconds: int(time.Since(a.started).Seconds()),
 		State:         a.state,
 		Error:         a.lastErr,
@@ -651,6 +683,7 @@ var secretFields = []struct {
 	{"openwa.api_key", func(c *Config) *string { return &c.OpenWA.APIKey }},
 	{"openwa.webhook.secret", func(c *Config) *string { return &c.OpenWA.Webhook.Secret }},
 	{"admin.password", func(c *Config) *string { return &c.Admin.Password }},
+	{"admin.oidc.client_secret", func(c *Config) *string { return &c.Admin.OIDC.ClientSecret }},
 }
 
 // loadRawConfig reads the config file as written, merged on the defaults but

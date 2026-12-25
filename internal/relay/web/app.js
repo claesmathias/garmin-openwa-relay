@@ -33,8 +33,17 @@ async function api(method, path, body) {
   const res = await fetch(path, opts);
   let data = null;
   try { data = await res.json(); } catch { /* empty body */ }
-  if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
+  if (res.status === 401 && data) signedOut();
+  if (!res.ok) throw Object.assign(new Error((data && data.error) || `HTTP ${res.status}`), { status: res.status });
   return data;
+}
+
+// signedOut offers to sign in again after an OpenID Connect session ended. It
+// does not leave the page by itself: there may be unsaved changes on it.
+function signedOut() {
+  $("#banners").replaceChildren(h("div", { class: "banner bad" },
+    h("p", {}, "You are signed out. Signing in again reloads the page; unsaved changes are lost."),
+    h("a", { class: "btn small", href: "/oidc/login" }, "Sign in")));
 }
 
 let toastTimer;
@@ -154,6 +163,9 @@ function digits(s) { return String(s || "").replace(/\D/g, ""); }
 function renderStatus(st) {
   lastStatus = st;
   $("#version").textContent = `garmin-openwa-relay ${st.version} · up ${duration(st.uptime_seconds)}`;
+
+  $("#signed-in").hidden = !st.user;
+  $("#user").textContent = st.user || "";
 
   const pill = $("#state-pill");
   const relay = st.relay;
@@ -276,7 +288,7 @@ async function refreshStatus(force) {
     renderStatus(await api("GET", "/api/status" + (force ? "?refresh=1" : "")));
   } catch (e) {
     $("#state-pill").className = "pill bad";
-    $("#state-pill").textContent = "Admin page unreachable";
+    $("#state-pill").textContent = e.status === 401 ? "Signed out" : "Admin page unreachable";
   }
   try {
     const logs = await api("GET", "/api/logs");
@@ -335,6 +347,14 @@ async function restart() {
   }
 }
 $("#restart-btn").addEventListener("click", restart);
+
+$("#logout-btn").addEventListener("click", async () => {
+  try {
+    location.href = (await api("POST", "/api/logout")).next;
+  } catch (e) {
+    toast("Sign out failed: " + e.message);
+  }
+});
 
 async function stopRelay() {
   if (!confirm("Stop the relay? Garmin and WhatsApp messages are not relayed until you start it again. The admin page keeps running.")) return;
@@ -476,9 +496,16 @@ const SECTIONS = [
   ] },
   { title: "Admin page", key: "admin", fields: [
     { key: "listen", label: "Listen address", help: "Applies after the process restarts. Empty turns this page off." },
-    { key: "password", label: "Password", kind: "secret", help: "HTTP basic auth, any user name. Required unless the address is loopback or auth is off. Applies after the process restarts." },
+    { key: "password", label: "Password", kind: "secret", help: "HTTP basic auth, any user name. Required unless the address is loopback, auth is off or OpenID Connect is used (which replaces it). Applies after the process restarts." },
     { key: "disable_auth", label: "Turn off basic auth (a proxy in front authenticates)", kind: "bool" },
     { key: "allowed_hosts", label: "Allowed host names", kind: "csv", help: "Host names you open this page with, e.g. relay.example.com. Type one and press Enter; click × to remove. Required without a password unless the address is loopback; localhost always works." },
+  ] },
+  { title: "Admin page sign-in (OpenID Connect)", key: "admin.oidc", fields: [
+    { key: "issuer", label: "Issuer URL", help: "e.g. https://auth.example.com. Signs you in through this provider instead of with the password. Empty turns it off. These settings apply after the process restarts." },
+    { key: "client_id", label: "Client ID" },
+    { key: "client_secret", label: "Client secret", kind: "secret", help: "Empty for a public client." },
+    { key: "redirect_url", label: "Redirect URL", help: "This page's address + /oidc/callback, e.g. https://relay.example.com/oidc/callback. Register the same one at the provider." },
+    { key: "allowed_users", label: "Allowed users", kind: "csv", keepCase: true, placeholder: "Add an email address and press Enter", help: "Verified email addresses, or user IDs (the sub claim). * lets in everyone the provider lets use this client." },
   ] },
 ];
 
@@ -508,7 +535,7 @@ function fieldInput(sectionKey, f, value) {
     const set = secretsSet[name];
     input = h("input", { type: "password", name, autocomplete: "new-password", placeholder: set ? "•••••••• (unchanged)" : "not set" });
   } else if (f.kind === "csv") {
-    return h("div", { class: "field" }, h("span", { class: "flabel" }, f.label), chipInput(name, value, f.placeholder), f.help ? h("span", { class: "help" }, f.help) : null);
+    return h("div", { class: "field" }, h("span", { class: "flabel" }, f.label), chipInput(name, value, f.placeholder, f.keepCase), f.help ? h("span", { class: "help" }, f.help) : null);
   } else if (f.kind === "phone") {
     input = h("input", { type: "tel", name, value: value ?? "", placeholder: "+32470123456", autocomplete: "off", spellcheck: "false" });
   } else {
@@ -519,7 +546,7 @@ function fieldInput(sectionKey, f, value) {
 
 // chipInput edits a list of strings as removable chips. The list is kept,
 // comma-separated, in a hidden input named name, which collectConfig reads.
-function chipInput(name, value, placeholder) {
+function chipInput(name, value, placeholder, keepCase) {
   const items = (Array.isArray(value) ? value : String(value ?? "").split(",")).map((x) => String(x).trim()).filter(Boolean);
   const hidden = h("input", { type: "hidden", name });
   const box = h("div", { class: "chips" });
@@ -535,7 +562,7 @@ function chipInput(name, value, placeholder) {
   const add = () => {
     let changed = false;
     for (const part of entry.value.split(/[\s,]+/)) {
-      const v = part.trim().toLowerCase();
+      const v = keepCase ? part.trim() : part.trim().toLowerCase();
       if (v && !items.includes(v)) { items.push(v); changed = true; }
     }
     entry.value = "";

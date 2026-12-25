@@ -232,10 +232,14 @@ type AdminConfig struct {
 	// and to these; this guards against DNS rebinding. With a password, an
 	// empty list allows any host.
 	AllowedHosts []string `yaml:"allowed_hosts"`
+	// OIDC replaces the password with a sign-in at an OpenID Connect provider.
+	OIDC OIDCConfig `yaml:"oidc"`
 }
 
-// authenticated reports whether the page asks for a password.
-func (a AdminConfig) authenticated() bool { return !a.DisableAuth && a.Password != "" }
+// authenticated reports whether the page asks for a password or a sign-in.
+func (a AdminConfig) authenticated() bool {
+	return a.OIDC.enabled() || !a.DisableAuth && a.Password != ""
+}
 
 // Check validates the admin settings.
 func (a AdminConfig) Check() error {
@@ -250,6 +254,12 @@ func (a AdminConfig) Check() error {
 			return fmt.Errorf("admin.allowed_hosts: %q is not a host name (leave out the scheme and port)", h)
 		}
 	}
+	if a.OIDC.enabled() {
+		if a.DisableAuth {
+			return fmt.Errorf("admin.disable_auth and admin.oidc exclude each other: turn one off")
+		}
+		return a.OIDC.check()
+	}
 	if IsLoopbackListen(a.Listen) {
 		return nil
 	}
@@ -260,7 +270,7 @@ func (a AdminConfig) Check() error {
 		return nil
 	}
 	if len(a.Password) < 8 {
-		return fmt.Errorf("admin.password (8+ characters) is required when admin.listen is not a loopback address, unless admin.disable_auth is set")
+		return fmt.Errorf("admin.password (8+ characters) is required when admin.listen is not a loopback address, unless admin.oidc or admin.disable_auth is set")
 	}
 	return nil
 }
@@ -304,6 +314,8 @@ func DefaultConfig() Config {
 		},
 		Alerts: AlertsConfig{CooldownMinutes: 30},
 		Log:    LogConfig{Level: "info"},
+		// Not nil, so that saving an empty list from the page adds nothing.
+		Admin: AdminConfig{OIDC: OIDCConfig{AllowedUsers: []string{}}},
 	}
 }
 
@@ -365,6 +377,7 @@ func (c *Config) normalize() {
 		}
 	}
 	c.Admin.AllowedHosts = hosts
+	c.Admin.OIDC.normalize()
 }
 
 // Validate checks that required config fields are present and consistent.
@@ -649,4 +662,14 @@ log:
 #   # auth off and list the host names you open the page with.
 #   # disable_auth: true
 #   # allowed_hosts: ["relay.example.com"]
+#   # Sign in with an OpenID Connect provider (Authelia, Authentik, Keycloak, Google, ...)
+#   # instead of the password.
+#   # oidc:
+#   #   issuer: "https://auth.example.com"
+#   #   client_id: "garmin-openwa-relay"
+#   #   client_secret: "..."
+#   #   # The page's address + /oidc/callback, as registered at the provider.
+#   #   redirect_url: "https://relay.example.com/oidc/callback"
+#   #   # Verified email addresses or user IDs; "*" = everyone the provider lets in.
+#   #   allowed_users: ["you@example.com"]
 `

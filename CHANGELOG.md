@@ -11,6 +11,9 @@ All notable changes to this project. Versions follow [semantic versioning](https
   without one it is readable and the secrets are left out. A backup is checked before it
   replaces the config, and the replaced config is kept as `config.yaml.bak`.
 
+- Admin page: sign in with an OpenID Connect provider (Authelia, Authentik, Keycloak, Google,
+  …) instead of the password, with a list of who may use the page (`admin.oidc`).
+
 ### Fixed
 
 - Docker image: `plan` and `plan-login` work as `docker compose run --rm relay plan`, like the

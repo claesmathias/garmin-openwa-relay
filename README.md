@@ -101,8 +101,8 @@ Optional, off until `admin.listen` is set. Tabs:
 - **Plan:** the inReach service plan of the plan account, with its own SMS login.
 - **Logs:** the latest 300 records.
 
-Use a password (HTTP basic auth, any user name), or behind a proxy that authenticates turn
-it off and list your host names:
+Use a password (HTTP basic auth, any user name), [OpenID Connect](#sign-in-with-openid-connect),
+or behind a proxy that authenticates turn auth off and list your host names:
 
 ```yaml
 admin:
@@ -114,6 +114,30 @@ admin:
 
 In Docker, publish it on loopback only (`127.0.0.1:8091:8091`). Changes to `admin` and `log`
 apply when the process restarts.
+
+### Sign in with OpenID Connect
+
+Signs you in through Authelia, Authentik, Keycloak, Google or another OpenID Connect provider
+instead of with the password. Register a client there (authorization code flow) with the
+redirect URL below and the scopes `openid email profile`, then:
+
+```yaml
+admin:
+  listen: ":8091"
+  oidc:
+    issuer: "https://auth.example.com"
+    client_id: "garmin-openwa-relay"
+    client_secret: "..."
+    redirect_url: "https://relay.example.com/oidc/callback"  # this page's address + /oidc/callback
+    allowed_users: ["you@example.com"]
+```
+
+`allowed_users` takes email addresses the provider reports as verified, and user IDs (the
+`sub` claim). If yours is refused, the page shows both, to copy from. `"*"` lets in everyone the
+provider lets use this client: never use it with a public provider such as Google.
+
+The password no longer counts once `issuer` is set. A sign-in lasts 12 hours, or until the
+process restarts. Locked out? Clear `issuer` in `config.yaml` and restart the container.
 
 ## Backup and restore
 

@@ -112,3 +112,17 @@ log:
 #   listen: "127.0.0.1:8091"
 #   # HTTP basic auth password (any user name); required unless listen is loopback.
 #   password: "replace-with-a-long-password"
+#   # Behind a proxy that authenticates (Cloudflare Access, Authelia, ...): turn basic
+#   # auth off and list the host names you open the page with.
+#   # disable_auth: true
+#   # allowed_hosts: ["relay.example.com"]
+#   # Sign in with an OpenID Connect provider (Authelia, Authentik, Keycloak, Google, ...)
+#   # instead of the password.
+#   # oidc:
+#   #   issuer: "https://auth.example.com"
+#   #   client_id: "garmin-openwa-relay"
+#   #   client_secret: "..."
+#   #   # The page's address + /oidc/callback, as registered at the provider.
+#   #   redirect_url: "https://relay.example.com/oidc/callback"
+#   #   # Verified email addresses or user IDs; "*" = everyone the provider lets in.
+#   #   allowed_users: ["you@example.com"]
