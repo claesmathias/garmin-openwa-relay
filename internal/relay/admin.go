@@ -271,6 +271,9 @@ func (a *Admin) Handler() http.Handler {
 	mux.HandleFunc("POST /api/plan/login/request", a.handlePlanLoginRequest)
 	mux.HandleFunc("POST /api/plan/login/confirm", a.handlePlanLoginConfirm)
 	mux.HandleFunc("POST /api/test-whatsapp", a.handleTestWhatsApp)
+	mux.HandleFunc("POST /api/test-alert", a.handleTestAlert)
+	mux.HandleFunc("GET /api/messages", a.handleMessages)
+	mux.HandleFunc("DELETE /api/messages", a.handleClearMessages)
 	return a.guard(mux)
 }
 
@@ -682,6 +685,8 @@ var secretFields = []struct {
 }{
 	{"openwa.api_key", func(c *Config) *string { return &c.OpenWA.APIKey }},
 	{"openwa.webhook.secret", func(c *Config) *string { return &c.OpenWA.Webhook.Secret }},
+	{"alerts.ntfy.token", func(c *Config) *string { return &c.Alerts.Ntfy.Token }},
+	{"alerts.email.password", func(c *Config) *string { return &c.Alerts.Email.Password }},
 	{"admin.password", func(c *Config) *string { return &c.Admin.Password }},
 	{"admin.oidc.client_secret", func(c *Config) *string { return &c.Admin.OIDC.ClientSecret }},
 }
@@ -1161,4 +1166,32 @@ func (a *Admin) handleTestWhatsApp(w http.ResponseWriter, r *http.Request) {
 	}
 	a.log.Info("Test message sent from the admin page", "chat", chat)
 	writeJSON(w, http.StatusOK, map[string]string{"chat": chat, "message_id": id})
+}
+
+// handleTestAlert sends a test alert over every channel of the saved config,
+// which need not be the running one.
+func (a *Admin) handleTestAlert(w http.ResponseWriter, _ *http.Request) {
+	cfg, err := Load(a.path)
+	if err == nil {
+		err = cfg.Validate()
+	}
+	if err != nil {
+		writeErr(w, http.StatusUnprocessableEntity, "%v", err)
+		return
+	}
+	alerter := NewAlerter(cfg.Alerts, NewOpenWA(cfg.OpenWA, a.log), nil, a.log)
+	if alerter == nil {
+		writeErr(w, http.StatusConflict, "no alert channel is set in the saved config")
+		return
+	}
+	results := alerter.deliver(alerter.channels, "test", "✅ garmin-openwa-relay: this is a test alert.")
+	out := make([]map[string]string, 0, len(results))
+	for _, c := range alerter.channels {
+		r := map[string]string{"channel": c.name()}
+		if err := results[c.name()]; err != nil {
+			r["error"] = err.Error()
+		}
+		out = append(out, r)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": out})
 }

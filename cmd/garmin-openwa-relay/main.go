@@ -656,6 +656,9 @@ func runRelay(ctx context.Context, cfg *relay.Config, admin *relay.Admin) error 
 		return fmt.Errorf("creating relay: %w", err)
 	}
 	if err := r.Resume(ctx); err != nil {
+		if ctx.Err() == nil {
+			r.Failed(err)
+		}
 		if relay.Transient(err) {
 			return fmt.Errorf("refreshing the Garmin session: %w", err)
 		}
@@ -670,6 +673,9 @@ func runRelay(ctx context.Context, cfg *relay.Config, admin *relay.Admin) error 
 	err = r.Run(ctx)
 	r.Stop()
 	if err != nil {
+		if ctx.Err() == nil {
+			r.Failed(err)
+		}
 		// A passing failure is logged where the retry is decided.
 		if !relay.Transient(err) {
 			slog.Error("Relay exited with error", "error", err)

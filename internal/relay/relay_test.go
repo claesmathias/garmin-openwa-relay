@@ -41,6 +41,25 @@ type fakeGarmin struct {
 	members   []gm.UserInfoModel
 	lookups   int
 	media     []byte // returned by DownloadMedia
+
+	nextID   uuid.UUID // the ID given to sent messages
+	convs    map[uuid.UUID][]gm.ConversationMessageModel
+	convErr  error
+	statuses []gm.StatusReceiptsForMessage
+}
+
+func (f *fakeGarmin) GetConversations(context.Context, ...gm.GetConversationsOption) (*gm.GetConversationsModel, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := &gm.GetConversationsModel{}
+	for id := range f.convs {
+		out.Conversations = append(out.Conversations, gm.ConversationMetaModel{ConversationID: id})
+	}
+	return out, f.convErr
+}
+
+func (f *fakeGarmin) GetUpdatedStatuses(context.Context, time.Time, ...gm.GetUpdatedStatusesOption) (*gm.GetUpdatedStatusesResponse, error) {
+	return &gm.GetUpdatedStatusesResponse{StatusReceiptsForMessages: f.statuses}, nil
 }
 
 func (f *fakeGarmin) SendMessage(_ context.Context, to []string, body string, _ ...gm.SendMessageOption) (*gm.SendMessageV2Response, error) {
@@ -50,7 +69,7 @@ func (f *fakeGarmin) SendMessage(_ context.Context, to []string, body string, _ 
 		return nil, f.err
 	}
 	f.sent = append(f.sent, sentGarmin{To: to, Body: body})
-	return &gm.SendMessageV2Response{}, nil
+	return &gm.SendMessageV2Response{MessageID: f.nextID}, nil
 }
 
 func (f *fakeGarmin) SendMediaMessage(ctx context.Context, to []string, body string, data []byte, mt gm.MediaType, opts ...gm.SendMessageOption) (*gm.SendMessageV2Response, error) {
@@ -71,7 +90,10 @@ func (f *fakeGarmin) DownloadMedia(context.Context, uuid.UUID, uuid.UUID, uuid.U
 	return f.media, nil
 }
 
-func (f *fakeGarmin) GetConversationDetail(context.Context, uuid.UUID, ...gm.GetConversationDetailOption) (*gm.ConversationDetailModel, error) {
+func (f *fakeGarmin) GetConversationDetail(_ context.Context, id uuid.UUID, _ ...gm.GetConversationDetailOption) (*gm.ConversationDetailModel, error) {
+	if msgs, ok := f.convs[id]; ok {
+		return &gm.ConversationDetailModel{Messages: msgs}, nil
+	}
 	return nil, fmt.Errorf("not in test")
 }
 
@@ -106,11 +128,22 @@ type fakeWA struct {
 	// noCaption makes SendImage fail when a caption is given, like a
 	// gateway that does not take one.
 	noCaption bool
+	err       error // of sending
+	imageErr  error
+	reactions []string
+}
+
+func (f *fakeWA) React(_ context.Context, chat, id, emoji string) error {
+	f.reactions = append(f.reactions, chat+" "+id+" "+emoji)
+	return nil
 }
 
 func (f *fakeWA) SendText(_ context.Context, to, content string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.err != nil {
+		return "", f.err
+	}
 	f.n++
 	f.sent = append(f.sent, sentWA{To: to, Text: content})
 	return fmt.Sprintf("STANZA%d", f.n), nil // Baileys sessions return the bare stanza ID
@@ -121,6 +154,10 @@ func (f *fakeWA) SendImage(ctx context.Context, to string, data []byte, mime, fi
 	if f.noCaption && caption != "" {
 		f.mu.Unlock()
 		return "", fmt.Errorf("caption not supported")
+	}
+	if f.imageErr != nil {
+		f.mu.Unlock()
+		return "", f.imageErr
 	}
 	f.images = append(f.images, sentImage{To: to, Mime: mime, Filename: filename, Caption: caption, Data: data})
 	f.mu.Unlock()
@@ -458,12 +495,15 @@ func garminUserID(addr string) string { return gm.PhoneToHermesUserID(addr) }
 
 func TestGarminSenderAsUserIDMatchesMapping(t *testing.T) {
 	r, g, w := testRelay(t, baseConfig())
-	// Members lookup fails: the mapping still matches on the derived ID.
+	// The mapping matches on the derived ID, without asking Garmin.
 	r.handleGarminMessage(context.Background(), garminMsg(garminUserID("+4711111111"), "Camp reached"))
 	require.Len(t, w.sent, 1)
 	assert.Equal(t, "4790000001@c.us", w.sent[0].To)
 	assert.Equal(t, "Camp reached", w.sent[0].Text)
-	assert.Equal(t, 1, g.lookups)
+	assert.Zero(t, g.lookups)
+	f, ok := r.store.Lookup("STANZA1")
+	require.True(t, ok)
+	assert.Equal(t, "+4711111111", f.GarminFrom, "replies go to the address, not the ID")
 }
 
 func TestGarminOwnUserIDIsNotEchoed(t *testing.T) {

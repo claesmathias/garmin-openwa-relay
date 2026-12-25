@@ -69,6 +69,7 @@ type RuntimeStatus struct {
 	Health            string       `json:"health"` // ok, degraded or unhealthy, as /healthz
 	OpenWASessionID   string       `json:"openwa_session_id,omitempty"`
 	Traffic           TrafficStats `json:"traffic"`
+	Waiting           int          `json:"waiting"` // deliveries that are tried again
 }
 
 // RuntimeStatus returns the relay's live state.
@@ -80,6 +81,7 @@ func (r *Relay) RuntimeStatus() RuntimeStatus {
 		GarminDownSeconds: h.DownSeconds,
 		Health:            h.Status,
 		Traffic:           r.stats.snapshot(),
+		Waiting:           r.outbox.Count(""),
 	}
 	if r.auth != nil {
 		st.Account = r.auth.Phone()

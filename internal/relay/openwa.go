@@ -315,6 +315,12 @@ func (c *OpenWA) SendVoiceNote(ctx context.Context, chatID string, data []byte, 
 	})
 }
 
+// React puts a reaction on a message, replacing the session's previous one.
+func (c *OpenWA) React(ctx context.Context, chatID, messageID, emoji string) error {
+	_, err := c.send(ctx, "react", map[string]any{"chatId": chatID, "messageId": messageID, "emoji": emoji})
+	return err
+}
+
 var errMediaTooLarge = errors.New("media too large")
 
 // DownloadMedia fetches the stored media of a message. It is used when the

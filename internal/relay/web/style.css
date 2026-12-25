@@ -138,6 +138,17 @@ dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .loglist .a { display: block; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .loglist.full { max-height: 70vh; overflow-y: auto; }
 
+.msglist { list-style: none; margin: 0; padding: 0; }
+.msglist li { padding: 10px 0; border-bottom: 1px solid var(--border); }
+.msglist li:last-child { border-bottom: 0; }
+.msglist p { margin: 4px 0 0; overflow-wrap: anywhere; }
+.msghead { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.msghead > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.msghead .pill { flex: none; }
+.msgtext { white-space: pre-wrap; }
+.msgerr { color: var(--bad); font-size: 12.5px; }
+.msgtime { color: var(--muted); font-size: 12.5px; }
+
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   font: inherit; font-weight: 500; padding: 7px 14px; border-radius: 8px; cursor: pointer;
@@ -215,7 +226,7 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid color-mix(i
   .brand, .top-actions { flex: 1 1 100%; min-width: 0; }
   .top-actions .btn { flex: 1; }
 
-  /* All five tabs fit on a 375 px wide phone without scrolling. */
+  /* Six tabs do not fit on a phone: the row scrolls sideways. */
   .tabs { gap: 0; scrollbar-width: none; }
   .tabs::-webkit-scrollbar { display: none; }
   .tabs button { padding: 10px 8px; flex: 1 0 auto; }

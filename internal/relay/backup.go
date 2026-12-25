@@ -228,7 +228,7 @@ func blankSecrets(cfg *Config) map[string]bool {
 		set[f.name] = *p != ""
 		*p = ""
 	}
-	for _, hs := range [][]Header{cfg.OpenWA.Headers, cfg.OpenWA.Webhook.Headers} {
+	for _, hs := range [][]Header{cfg.OpenWA.Headers, cfg.OpenWA.Webhook.Headers, cfg.Alerts.Webhook.Headers} {
 		for i := range hs {
 			hs[i].Value = ""
 		}
@@ -248,6 +248,7 @@ func fillSecrets(next, current *Config) bool {
 	for _, hs := range [][2][]Header{
 		{next.OpenWA.Headers, current.OpenWA.Headers},
 		{next.OpenWA.Webhook.Headers, current.OpenWA.Webhook.Headers},
+		{next.Alerts.Webhook.Headers, current.Alerts.Webhook.Headers},
 	} {
 		filled = keepHeaderValues(hs[0], hs[1]) || filled
 	}

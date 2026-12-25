@@ -14,8 +14,24 @@ All notable changes to this project. Versions follow [semantic versioning](https
 - Admin page: sign in with an OpenID Connect provider (Authelia, Authentik, Keycloak, Google,
   …) instead of the password, with a list of who may use the page (`admin.oidc`).
 
+- Garmin messages that came in while the relay was not connected are forwarded afterwards,
+  up to `forwarding.catch_up_hours` (24) back.
+- A delivery that fails because WhatsApp or Garmin can't be reached is kept on disk and tried
+  again for up to `forwarding.retry_hours` (24), instead of being dropped.
+- A WhatsApp message gets a ✅ reaction once Garmin reports it delivered, or a ❌ and a
+  notice when Garmin could not deliver it (`forwarding.delivery_status`).
+- WhatsApp commands `/last`, `/status` and `/help`, answered by the relay
+  (`forwarding.commands`). A message of only a slash and a word no longer goes to Garmin.
+- Admin page: a *Messages* tab with the recent messages and their status. The messages are
+  stored for `history.days` (7) days, text and positions included; set 0 to keep none.
+- Alerts by ntfy, webhook and email besides WhatsApp, with a *Send test alert* button. New
+  alerts: WhatsApp disconnected, a Garmin message given up on, the relay not able to run.
+
 ### Fixed
 
+- Lost Garmin connections are noticed: only the first connection was reported, so an outage
+  did not show on the admin page or `/healthz` and sent no alert. When reconnecting failed for
+  15 minutes the relay stayed up without relaying anything; now it starts over.
 - Docker image: `plan` and `plan-login` work as `docker compose run --rm relay plan`, like the
   other commands.
 

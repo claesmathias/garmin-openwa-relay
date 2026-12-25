@@ -26,6 +26,7 @@
 
 <nav class="tabs" role="tablist">
   <button type="button" role="tab" data-tab="status" aria-selected="true">Status</button>
+  <button type="button" role="tab" data-tab="messages" aria-selected="false">Messages</button>
   <button type="button" role="tab" data-tab="config" aria-selected="false">Config</button>
   <button type="button" role="tab" data-tab="login" aria-selected="false">Garmin login</button>
   <button type="button" role="tab" data-tab="plan" aria-selected="false">Plan</button>
@@ -78,6 +79,27 @@
         <button type="button" class="link" data-goto="logs">All logs →</button>
       </div>
       <ul class="loglist" id="recent-problems"></ul>
+    </article>
+  </section>
+
+  <section id="tab-messages" class="tab" hidden>
+    <article class="card">
+      <div class="card-head">
+        <h2>Messages</h2>
+        <div class="row">
+          <label class="inline">Show
+            <select id="msg-filter">
+              <option value="">all</option>
+              <option value="whatsapp">Garmin → WhatsApp</option>
+              <option value="garmin">WhatsApp → Garmin</option>
+              <option value="open">waiting or failed</option>
+            </select>
+          </label>
+          <button type="button" class="btn small danger" id="clear-messages">Delete all</button>
+        </div>
+      </div>
+      <p class="hint" id="messages-hint"></p>
+      <ul class="msglist" id="messages"></ul>
     </article>
   </section>
 
