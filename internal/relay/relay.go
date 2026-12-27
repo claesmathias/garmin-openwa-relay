@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -72,6 +73,9 @@ type Relay struct {
 	garminQ chan gm.MessageModel
 	waQ     chan *WAMessage
 	statusQ chan garminStatus
+	// gapSince is from when messages may have been missed while the connection
+	// was renewed; nil for never.
+	gapSince atomic.Pointer[time.Time]
 	// catchUpNow asks for a look for missed Garmin messages.
 	catchUpNow chan struct{}
 	workers    sync.WaitGroup
@@ -461,6 +465,8 @@ func (r *Relay) Run(ctx context.Context) error {
 	})
 	r.sr.OnRenew(func() {
 		r.log.Info("SignalR connection renewed before its token expired", r.garminSessionAttrs()...)
+		gap := time.Now().Add(-renewGap)
+		r.gapSince.CompareAndSwap(nil, &gap)
 		r.lookForMissed() // for what came in between
 	})
 	r.sr.OnClose(func() {
@@ -1280,11 +1286,14 @@ func (s *seenSet) remove(id string) {
 	delete(s.ids, id)
 }
 
-// stopping marks an error as cancelled when ctx was: a converter killed
-// because the relay stops only reports that it was killed.
+// errConversion marks a conversion that was cut short.
+var errConversion = errors.New("the conversion did not finish")
+
+// stopping adds why ctx ended to an error of a converter, which only reports
+// that it was killed. Trying again later is worth it then.
 func stopping(ctx context.Context, err error) error {
-	if c := ctx.Err(); errors.Is(c, context.Canceled) {
-		return fmt.Errorf("%w (%w)", err, c)
+	if c := ctx.Err(); c != nil {
+		return fmt.Errorf("%w: %w (%w)", errConversion, c, err)
 	}
 	return err
 }

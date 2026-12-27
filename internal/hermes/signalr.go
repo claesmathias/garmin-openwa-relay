@@ -210,6 +210,7 @@ func (sr *HermesSignalR) Start(ctx context.Context) error {
 				return nil
 			}
 			cancel()
+			sr.setOpen(false) // also during a renewal
 			return fmt.Errorf("%w: %v", ErrConnectionLost, client.Err())
 		default:
 			if time.Since(up) > giveUpAfter && ctx.Err() == nil {

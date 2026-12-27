@@ -215,6 +215,76 @@ func TestMessagesStayInOrder(t *testing.T) {
 	assert.Equal(t, "one", *due[0].Msg.MessageBody)
 }
 
+// A message that fails again must not be passed by a later one in the same pass.
+func TestLaterMessagesWaitForAFailedOne(t *testing.T) {
+	r, g, _ := testRelay(t, baseConfig())
+	ctx := context.Background()
+	g.err = &gm.APIError{StatusCode: 503}
+	r.handleWAMessage(ctx, waMsg(t, textFrom(dadChat, "A1", "one")))
+	r.handleWAMessage(ctx, waMsg(t, textFrom(dadChat, "A2", "two")))
+	pass := func() (ran int) {
+		for _, j := range r.outbox.Due(ToGarmin) {
+			if r.outbox.isDue(j.ID) {
+				r.runJob(ctx, j)
+				ran++
+			}
+		}
+		return ran
+	}
+	assert.Equal(t, 1, pass(), "the second waits for the first")
+	assert.Zero(t, pass(), "and does not make it due every time")
+	for range keepOrderFor {
+		r.outbox.Kick(ToGarmin)
+		pass()
+	}
+	r.outbox.Kick(ToGarmin)
+	assert.Equal(t, 2, pass(), "a message that keeps failing does not hold up the rest for good")
+	g.err = nil
+	r.outbox.Kick(ToGarmin)
+	pass()
+	require.Len(t, g.sent, 2)
+	assert.Equal(t, "one", g.sent[0].Body)
+}
+
+func TestTextThatTimesOutIsRepeatedSlowly(t *testing.T) {
+	r, _, w := testRelay(t, baseConfig())
+	w.err = context.DeadlineExceeded
+	r.handleGarminMessage(context.Background(), garminMsg("+4711111111", "x"))
+	for range maxTimeouts {
+		runJobs(r)
+	}
+	j := onlyJob(r)
+	require.NotNil(t, j, "a text is not given up")
+	assert.Greater(t, time.Until(j.Next), slowRetry-time.Minute)
+}
+
+func TestConversionCutShortIsRetried(t *testing.T) {
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	err := stopping(ctx, errors.New("ffmpeg: signal: killed"))
+	assert.True(t, retryable(err))
+	assert.True(t, timedOut(err))
+	bad := errors.New("bad file")
+	assert.Equal(t, bad, stopping(context.Background(), bad))
+}
+
+func TestStoppingOnPurposeEndsTheFailure(t *testing.T) {
+	cfg := baseConfig()
+	cfg.Garmin.SessionDir = t.TempDir()
+	open := func() *State { return OpenState(sessionDirOf(&cfg), cfg.Garmin.Phone, discardLog()) }
+	require.False(t, open().failing().IsZero())
+	ForgetFailures(&cfg, discardLog())
+	assert.True(t, open().d.FailingSince.IsZero())
+}
+
+func TestDamagedReplyListDoesNotStopTheRelay(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "forwarded_messages.json"), []byte("[{"), 0o600))
+	s, err := NewMsgStore(dir, 7)
+	require.NoError(t, err)
+	require.NoError(t, s.Add(Forwarded{Stanza: "S", SentAt: time.Now()}))
+}
+
 func TestStoppingMidRetryDoesNotRepeatTheAttachment(t *testing.T) {
 	r, g, w := testRelay(t, baseConfig())
 	g.media = []byte("ogg")
@@ -372,6 +442,29 @@ func TestCatchUpOffForgetsTheTimeInBetween(t *testing.T) {
 	require.NoError(t, r.catchUp(context.Background()))
 	baseline, _ := r.state.sync()
 	assert.WithinDuration(t, time.Now(), baseline, time.Second)
+}
+
+// With catching up off, a message that came in while the relay renewed its
+// connection is still forwarded, but nothing older.
+func TestRenewalGapIsLookedAtWithCatchUpOff(t *testing.T) {
+	cfg := baseConfig()
+	cfg.Forwarding.CatchUpHours = 0
+	r, g, w := testRelay(t, cfg)
+	g.convs = map[uuid.UUID][]gm.ConversationMessageModel{uuid.New(): {
+		historyMsg("+4711111111", "gap", time.Now().Add(-5*time.Second)),
+		historyMsg("+4711111111", "older", time.Now().Add(-time.Hour)),
+	}}
+	require.NoError(t, r.catchUp(context.Background()))
+	assert.Empty(t, w.sent)
+	gap := time.Now().Add(-renewGap)
+	r.gapSince.Store(&gap)
+	g.convErr = errors.New("offline")
+	require.Error(t, r.catchUp(context.Background()))
+	g.convErr = nil
+	require.NoError(t, r.catchUp(context.Background()), "tried again")
+	require.Len(t, w.sent, 1)
+	assert.Contains(t, w.sent[0].Text, "gap")
+	assert.Nil(t, r.gapSince.Load())
 }
 
 func TestDeliveryStatus(t *testing.T) {

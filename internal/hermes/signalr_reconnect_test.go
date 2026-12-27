@@ -275,6 +275,47 @@ func TestEndedByTheServerIsNotTakenForConnected(t *testing.T) {
 	assert.EqualValues(t, 1, closes.Load())
 }
 
+// The same while the connection is being renewed, which is not reported as an
+// outage at first.
+func TestEndedByTheServerDuringARenewal(t *testing.T) {
+	old := stateCheckInterval
+	stateCheckInterval = 200 * time.Millisecond
+	t.Cleanup(func() { stateCheckInterval = old })
+	var dials atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/messaging/negotiate", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"connectionId": "x"}`))
+	})
+	mux.HandleFunc("/messaging", func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		n := dials.Add(1)
+		_, _, _ = c.Read(r.Context()) // the handshake
+		_ = c.Write(r.Context(), websocket.MessageText, []byte("{}\x1e"))
+		if n > 1 {
+			_ = c.Write(r.Context(), websocket.MessageText, []byte(`{"type":7,"error":"restarting"}`+"\x1e"))
+		}
+		_, _, _ = c.Read(r.Context())
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	sr := NewHermesSignalR(newTestAuth(srv.URL), WithSignalRLogger(discardLogger()))
+	var closes atomic.Int32
+	sr.OnOpen(func() {
+		sr.mu.Lock()
+		sr.renewAt = time.Time{}
+		sr.mu.Unlock()
+	})
+	sr.OnClose(func() { closes.Add(1) })
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	assert.ErrorIs(t, sr.Start(ctx), ErrConnectionLost)
+	assert.EqualValues(t, 2, dials.Load())
+	assert.EqualValues(t, 1, closes.Load())
+}
+
 // When a handshake fails the library keeps using that dead connection. Start
 // must give up on it, and work when called again.
 func TestFailedHandshakeIsNotRetriedForLong(t *testing.T) {

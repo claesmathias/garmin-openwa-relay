@@ -42,6 +42,7 @@ All notable changes to this project. Versions follow [semantic versioning](https
   while it is being fetched; the running relay, a restart, the `check` command and a new login
   no longer use up each other's token; a token that Garmin refuses early is replaced; the login
   file survives a crash; and a login that could not be saved is reported as failed.
+- A damaged `forwarded_messages.json` no longer keeps the relay from starting.
 - Admin page: asking for an SMS code while an earlier one is still valid no longer times out.
 - The signed address of a Garmin attachment no longer ends up in logs and error messages.
 - Lost Garmin connections are noticed: only the first connection was reported, so an outage

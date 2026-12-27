@@ -72,7 +72,8 @@ held back too, so a typo costs no satellite message.
 
 Messages that arrive more than 10 minutes after they were written say when that was, in the
 time zone of the container (`TZ`). Messages that wait stay in order: a new one goes behind
-them, not past them. If a connection breaks while a message is being handed
+them, not past them. Only one that has failed about seven times, over half an hour or less, no
+longer holds up the ones behind it. If a connection breaks while a message is being handed
 over, nobody can tell whether it arrived: the relay sends it again, so in rare cases one
 arrives twice.
 
