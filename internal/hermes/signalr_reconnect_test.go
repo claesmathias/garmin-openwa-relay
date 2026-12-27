@@ -275,4 +275,55 @@ func TestEndedByTheServerIsNotTakenForConnected(t *testing.T) {
 	assert.EqualValues(t, 1, closes.Load())
 }
 
+// When a handshake fails the library keeps using that dead connection. Start
+// must give up on it, and work when called again.
+func TestFailedHandshakeIsNotRetriedForLong(t *testing.T) {
+	oldCheck, oldGiveUp := stateCheckInterval, giveUpAfter
+	stateCheckInterval, giveUpAfter = 20*time.Millisecond, 2*time.Second
+	t.Cleanup(func() { stateCheckInterval, giveUpAfter = oldCheck, oldGiveUp })
+	var dials atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/messaging/negotiate", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"connectionId": "x"}`))
+	})
+	mux.HandleFunc("/messaging", func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		n := dials.Add(1)
+		if n == 2 {
+			_ = c.CloseNow()
+			return
+		}
+		_, _, _ = c.Read(r.Context()) // the handshake
+		_ = c.Write(r.Context(), websocket.MessageText, []byte("{}\x1e"))
+		if n == 1 {
+			time.Sleep(300 * time.Millisecond)
+			_ = c.CloseNow()
+			return
+		}
+		_, _, _ = c.Read(r.Context())
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	sr := NewHermesSignalR(newTestAuth(srv.URL), WithSignalRLogger(discardLogger()))
+	opened := make(chan struct{}, 5)
+	sr.OnOpen(func() { opened <- struct{}{} })
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	assert.ErrorIs(t, sr.Start(ctx), ErrConnectionLost)
+	assert.EqualValues(t, 2, dials.Load(), "the library never dialled again")
+	<-opened
+	done := make(chan error, 1)
+	go func() { done <- sr.Start(ctx) }()
+	select {
+	case <-opened:
+	case <-time.After(5 * time.Second):
+		t.Error("the second start does not connect")
+	}
+	sr.Stop()
+	assert.NoError(t, <-done)
+}
+
 func discardLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }

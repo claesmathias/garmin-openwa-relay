@@ -167,6 +167,7 @@ func (sr *HermesSignalR) Start(ctx context.Context) error {
 	// The state is polled: the library's ObserveStateChanged holds the
 	// client's lock while it waits for the observer.
 	var renewing time.Time // until when a missing connection is only being renewed
+	up := time.Now()       // when the connection was last seen up
 	lost := func() {
 		if time.Now().After(renewing) {
 			sr.setOpen(false)
@@ -192,6 +193,7 @@ func (sr *HermesSignalR) Start(ctx context.Context) error {
 		}
 		switch state {
 		case signalr.ClientConnected:
+			up = time.Now()
 			if n != attempt && !renewing.IsZero() {
 				renewing = time.Time{}
 				if sr.isOpen() && sr.onRenew != nil {
@@ -209,9 +211,20 @@ func (sr *HermesSignalR) Start(ctx context.Context) error {
 			}
 			cancel()
 			return fmt.Errorf("%w: %v", ErrConnectionLost, client.Err())
+		default:
+			if time.Since(up) > giveUpAfter && ctx.Err() == nil {
+				cancel()
+				sr.setOpen(false)
+				return fmt.Errorf("%w: not connected for %s", ErrConnectionLost, giveUpAfter)
+			}
 		}
 	}
 }
+
+// giveUpAfter is how long the library may try to reconnect before Start gives
+// up on it. Once a handshake fails, the library goes on with that same dead
+// connection for 15 minutes; a new client does better. A variable for tests.
+var giveUpAfter = 2 * time.Minute
 
 // minRenewInterval keeps a token that is short-lived, or a clock that is
 // wrong, from renewing the connection all the time. A variable for tests.
@@ -312,6 +325,9 @@ func (sr *HermesSignalR) connect(ctx context.Context, hubURL string) (signalr.Co
 	sr.logger.Log(context.TODO(), LevelTrace, "SignalR connector: negotiate response",
 		"status", resp.StatusCode, "body", truncate(string(body), 2000))
 
+	if resp.StatusCode == http.StatusUnauthorized {
+		sr.auth.rejectToken(token) // the next attempt gets a new one
+	}
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("negotiate failed: %s %s", resp.Status, truncate(string(body), 500))
 	}

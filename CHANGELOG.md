@@ -4,6 +4,8 @@ All notable changes to this project. Versions follow [semantic versioning](https
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-27
+
 ### Added
 
 - Backup and restore of the config, on the *Config* tab and with the `backup` and `restore`
@@ -31,10 +33,17 @@ All notable changes to this project. Versions follow [semantic versioning](https
 
 ### Fixed
 
-- The relay no longer stops receiving Garmin messages after the Garmin token expires (about an
-  hour). The connection is replaced with a new token just before that, and when Garmin ends it
-  for good the relay connects again. Before, the admin page kept showing *connected* until the
-  relay was restarted.
+- The relay no longer goes deaf for Garmin messages until someone restarts it. A reconnect had
+  no time limit and could hang for good, and a connection that Garmin ended for good was never
+  opened again, while the admin page kept showing *connected*. Connecting now has a time limit,
+  a new connection is made whenever one ends, and each is replaced about every hour, before the
+  token it was opened with expires.
+- Garmin login: a new token is no longer lost when the page is closed or the relay restarts
+  while it is being fetched; the running relay, a restart, the `check` command and a new login
+  no longer use up each other's token; a token that Garmin refuses early is replaced; the login
+  file survives a crash; and a login that could not be saved is reported as failed.
+- Admin page: asking for an SMS code while an earlier one is still valid no longer times out.
+- The signed address of a Garmin attachment no longer ends up in logs and error messages.
 - Lost Garmin connections are noticed: only the first connection was reported, so an outage
   did not show on the admin page or `/healthz` and sent no alert. When reconnecting failed for
   15 minutes the relay stayed up without relaying anything; now it keeps trying.
@@ -271,6 +280,7 @@ First release of the WhatsApp relay, forked from
 [0.6.2]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.5.4...v0.6.0
+[0.7.0]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.6.4...v0.7.0
 [0.5.4]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/claesmathias/garmin-openwa-relay/compare/v0.5.1...v0.5.2
