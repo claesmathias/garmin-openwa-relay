@@ -125,6 +125,12 @@ func ReportFailure(cfg *Config, err error, log *slog.Logger) (done bool) {
 	return reportFailure(NewAlerter(cfg.Alerts, NewOpenWA(cfg.OpenWA, log), state, log), state, err)
 }
 
+// ForgetFailures ends the time that the relay is taken to be failing, when
+// someone stops it on purpose.
+func ForgetFailures(cfg *Config, log *slog.Logger) {
+	OpenState(sessionDirOf(cfg), cfg.Garmin.Phone, log).working()
+}
+
 func reportFailure(a *Alerter, state *State, err error) (done bool) {
 	since := state.failing()
 	if !Transient(err) {

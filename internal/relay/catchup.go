@@ -21,6 +21,8 @@ const (
 	catchUpRetry    = time.Minute
 	catchUpPage     = 50
 	catchUpPages    = 10
+	// renewGap is how far to look back after a renewal of the connection.
+	renewGap = 2 * time.Minute
 	// lateAfter is how old a message must be to be posted with its time.
 	lateAfter = 10 * time.Minute
 )
@@ -62,12 +64,24 @@ func (r *Relay) catchUp(ctx context.Context) error {
 	start := time.Now()
 	r.showPending(ctx)
 	errs := []error{r.catchUpStatuses(ctx)}
-	if r.cfg.Forwarding.CatchUpHours <= 0 {
-		// Nothing from this time is wanted if it is turned on later.
-		r.state.update(func(d *stateData) { d.Baseline, d.SyncedAt = start, start })
-		return errs[0]
-	}
 	baseline, since := r.state.sync()
+	gap := r.gapSince.Swap(nil)
+	if r.cfg.Forwarding.CatchUpHours <= 0 {
+		// Nothing from this time is wanted if it is turned on later, and now
+		// only what the relay itself missed by renewing its connection.
+		defer r.state.update(func(d *stateData) { d.Baseline, d.SyncedAt = start, start })
+		if gap == nil {
+			return errs[0]
+		}
+		missed, complete, err := r.missedSince(ctx, *gap)
+		for _, m := range missed {
+			complete = r.handleGarminMessage(ctx, m) && complete
+		}
+		if !complete && time.Since(*gap) < time.Hour {
+			r.gapSince.CompareAndSwap(nil, gap)
+		}
+		return errors.Join(errs[0], err)
+	}
 	since = since.Add(-catchUpOverlap)
 	if oldest := start.Add(-time.Duration(r.cfg.Forwarding.CatchUpHours) * time.Hour); since.Before(oldest) {
 		since = oldest

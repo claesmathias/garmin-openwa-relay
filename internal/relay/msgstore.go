@@ -3,6 +3,7 @@ package relay
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -100,7 +101,9 @@ func (s *MsgStore) load() error {
 	}
 	var list []Forwarded
 	if err := json.Unmarshal(data, &list); err != nil {
-		return fmt.Errorf("parsing message store: %w", err)
+		// It only says whom a reply goes to: no reason not to start.
+		slog.Warn("Could not read which messages were forwarded; replies to earlier ones need a new Garmin message", "path", s.path, "error", err)
+		return nil
 	}
 	for _, f := range list {
 		if time.Since(f.SentAt) <= s.window {

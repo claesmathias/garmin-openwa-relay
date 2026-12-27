@@ -609,7 +609,10 @@ func cmdRun() {
 			case retryCancelled:
 				continue // the loop condition sees ctx
 			}
-			paused = true // stopped from the page while waiting
+			paused, reported = true, true // stopped from the page while waiting
+		}
+		if paused && used != nil {
+			relay.ForgetFailures(used, slog.Default())
 		}
 		failures = 0
 		switch {

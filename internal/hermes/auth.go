@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -99,6 +101,10 @@ type HermesAuth struct {
 	httpClient *http.Client
 	logger     *slog.Logger
 	mu         sync.Mutex
+
+	refreshedAt time.Time // when the tokens last came from Garmin
+	unsaved     bool      // the tokens in memory are newer than the saved ones
+	saveTried   time.Time
 }
 
 // NewHermesAuth creates a new HermesAuth with the given options.
@@ -211,9 +217,18 @@ func (a *HermesAuth) ConfirmOTP(ctx context.Context, otpReq *OtpRequest, otpCode
 		return fmt.Errorf("decoding registration response: %w", err)
 	}
 
-	a.logger.Debug("Registration successful", "instanceId", reg.InstanceID)
-	a.storeCredentials(reg.InstanceID, &reg.AccessAndRefreshToken)
+	if reg.AccessAndRefreshToken.AccessToken == "" || reg.AccessAndRefreshToken.RefreshToken == "" || reg.InstanceID == "" {
+		return errors.New("the code was accepted, but the answer holds no complete login")
+	}
 
+	a.logger.Debug("Registration successful", "instanceId", reg.InstanceID)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	defer lockSession(a.credsPath())()
+	a.setCredentials(reg.InstanceID, &reg.AccessAndRefreshToken)
+	if err := a.saveCredentials(); err != nil {
+		return fmt.Errorf("the login worked but could not be saved: %w", err)
+	}
 	return nil
 }
 
@@ -344,25 +359,16 @@ func (a *HermesAuth) Resume(ctx context.Context) error {
 		return fmt.Errorf("no session directory configured")
 	}
 
-	data, err := os.ReadFile(credsPath)
-	if err != nil {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	creds, err := readCredentials(credsPath)
+	if errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("no saved credentials found at %s: call RequestOTP() + ConfirmOTP() first", credsPath)
 	}
-
-	var creds struct {
-		AccessToken  string  `json:"access_token"`
-		RefreshToken string  `json:"refresh_token"`
-		InstanceID   string  `json:"instance_id"`
-		ExpiresAt    float64 `json:"expires_at"`
+	if err != nil {
+		return fmt.Errorf("reading the saved credentials: %w", err)
 	}
-	if err := json.Unmarshal(data, &creds); err != nil {
-		return fmt.Errorf("parsing credentials: %w", err)
-	}
-
-	a.AccessToken = creds.AccessToken
-	a.RefreshToken = creds.RefreshToken
-	a.InstanceID = creds.InstanceID
-	a.ExpiresAt = creds.ExpiresAt
+	a.useCredentials(creds)
 
 	a.logger.Debug("Resumed credentials",
 		"instanceId", a.InstanceID,
@@ -371,7 +377,7 @@ func (a *HermesAuth) Resume(ctx context.Context) error {
 	)
 
 	if a.TokenExpired() {
-		return a.RefreshHermesToken(ctx)
+		return a.refreshHermesTokenLocked(ctx)
 	}
 
 	return nil
@@ -380,17 +386,13 @@ func (a *HermesAuth) Resume(ctx context.Context) error {
 // Headers returns auth headers for Hermes REST API requests.
 // It automatically refreshes expired tokens.
 func (a *HermesAuth) Headers(ctx context.Context) (http.Header, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	if a.TokenExpired() {
-		if err := a.refreshHermesTokenLocked(ctx); err != nil {
-			return nil, err
-		}
+	token, err := a.AccessTokenFactory(ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	h := http.Header{}
-	h.Set("Authorization", "Bearer "+a.AccessToken)
+	h.Set("Authorization", "Bearer "+token)
 	h.Set("Api-Version", "2.0")
 	return h, nil
 }
@@ -403,6 +405,13 @@ func (a *HermesAuth) TokenExpired() bool {
 	return float64(time.Now().Unix()) >= a.ExpiresAt-tokenExpiryBuffer
 }
 
+// TokenExpires returns when the current access token expires.
+func (a *HermesAuth) TokenExpires() time.Time {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return time.Unix(int64(a.ExpiresAt), 0)
+}
+
 // RefreshHermesToken refreshes the Hermes access token.
 func (a *HermesAuth) RefreshHermesToken(ctx context.Context) error {
 	a.mu.Lock()
@@ -410,7 +419,55 @@ func (a *HermesAuth) RefreshHermesToken(ctx context.Context) error {
 	return a.refreshHermesTokenLocked(ctx)
 }
 
+// refreshHermesTokenLocked gets new tokens. Garmin may accept each refresh
+// token only once, so that a new one must not get lost, and that others using
+// the same saved session (a relay that is stopping, the check command, a new
+// login) are taken into account.
 func (a *HermesAuth) refreshHermesTokenLocked(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	defer lockSession(a.credsPath())()
+	if a.adoptSaved() && !a.TokenExpired() {
+		return nil
+	}
+	err := a.requestRefresh(ctx)
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode < 500 && a.adoptSaved() {
+		// Another process was first.
+		if !a.TokenExpired() {
+			return nil
+		}
+		err = a.requestRefresh(ctx)
+	}
+	return err
+}
+
+// adoptSaved takes over the saved tokens if they are newer than ours and for
+// the same account.
+func (a *HermesAuth) adoptSaved() bool {
+	if a.credsPath() == "" || a.unsaved {
+		return false
+	}
+	saved, err := readCredentials(a.credsPath())
+	if err != nil || saved.AccessToken == "" || saved.RefreshToken == "" || saved.InstanceID == "" ||
+		saved.ExpiresAt < a.ExpiresAt || saved.RefreshToken == a.RefreshToken || saved.AccessToken == a.AccessToken {
+		return false
+	}
+	ours, theirs := TokenPhone(a.AccessToken), TokenPhone(saved.AccessToken)
+	if ours != "" && theirs != "" {
+		if !SamePhone(ours, theirs) {
+			return false
+		}
+	} else if saved.InstanceID != a.InstanceID {
+		return false
+	}
+	a.logger.Debug("Using newer saved Garmin credentials")
+	a.useCredentials(saved)
+	return true
+}
+
+func (a *HermesAuth) requestRefresh(ctx context.Context) error {
 	if a.RefreshToken == "" || a.InstanceID == "" {
 		return fmt.Errorf("no refresh token / instance ID: call RequestOTP() + ConfirmOTP() first")
 	}
@@ -429,6 +486,10 @@ func (a *HermesAuth) refreshHermesTokenLocked(ctx context.Context) error {
 		"Content-Type": {"application/json"},
 	}
 
+	// Once sent, the answer is waited for even if the caller gives up: the old
+	// refresh token may be worthless by then.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
 	resp, err := a.doRequest(ctx, "POST", url, headers, bodyBytes)
 	if err != nil {
 		return err
@@ -443,21 +504,68 @@ func (a *HermesAuth) refreshHermesTokenLocked(ctx context.Context) error {
 	if err := json.NewDecoder(resp.Body).Decode(&reg); err != nil {
 		return fmt.Errorf("decoding refresh response: %w", err)
 	}
-
-	// The admin page may have just logged another account in to the same
-	// session directory: keep our refreshed token in memory, but do not
-	// overwrite that newer login before the relay restarts on it.
-	if saved := SessionPhone(a.SessionDir); a.SessionDir != "" && saved != "" &&
-		!SamePhone(saved, TokenPhone(reg.AccessAndRefreshToken.AccessToken)) {
-		a.logger.Warn("The saved Garmin session is now for another account; not overwriting it", "saved", saved)
-		a.setCredentials(reg.InstanceID, &reg.AccessAndRefreshToken)
-		return nil
+	tokens := reg.AccessAndRefreshToken
+	if tokens.AccessToken == "" {
+		return errors.New("the refresh response has no access token")
 	}
-	a.storeCredentials(reg.InstanceID, &reg.AccessAndRefreshToken)
+	if tokens.RefreshToken == "" { // not replaced: the old one stays valid
+		tokens.RefreshToken = a.RefreshToken
+	}
+	if reg.InstanceID == "" {
+		reg.InstanceID = a.InstanceID
+	}
+	a.setCredentials(reg.InstanceID, &tokens)
+	a.saveRefreshed()
 	a.logger.Info("Garmin token refreshed", "account", TokenPhone(a.AccessToken),
 		"token_expires", time.Unix(int64(a.ExpiresAt), 0).Format(time.RFC3339))
 	return nil
 }
+
+// saveRefreshed saves refreshed tokens, unless the session directory holds
+// another login by now: the relay is about to restart on that one.
+func (a *HermesAuth) saveRefreshed() {
+	path := a.credsPath()
+	if path == "" {
+		return
+	}
+	if saved, err := readCredentials(path); err == nil && saved.AccessToken != "" {
+		phone := TokenPhone(saved.AccessToken)
+		if phone != "" && !SamePhone(phone, TokenPhone(a.AccessToken)) {
+			a.logger.Warn("The saved Garmin session is now for another account; not overwriting it", "saved", phone)
+			a.unsaved = false
+			return
+		}
+		if saved.InstanceID != "" && saved.InstanceID != a.InstanceID {
+			a.logger.Info("There is a newer Garmin login for this account; not overwriting it")
+			a.unsaved = false
+			return
+		}
+	}
+	a.saveTried = time.Now()
+	if err := a.saveCredentials(); err != nil {
+		a.unsaved = true
+		a.logger.Error("Could not save the Garmin login; a restart now may need a new SMS login. Trying again", "error", err)
+	}
+}
+
+// rejectToken is called when Garmin refused token before it expired. It
+// reports whether trying again with a new one makes sense.
+func (a *HermesAuth) rejectToken(token string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.AccessToken != token {
+		return true
+	}
+	if time.Since(a.refreshedAt) < rejectInterval || a.RefreshToken == "" {
+		return false // a new token does not help
+	}
+	a.logger.Info("Garmin refused the token before it expired; getting a new one")
+	a.ExpiresAt = float64(time.Now().Unix())
+	return true
+}
+
+// rejectInterval is the least time between two refreshes for refused tokens.
+const rejectInterval = 5 * time.Minute
 
 // AccessTokenFactory returns the current access token, refreshing if needed.
 // Used by the SignalR client.
@@ -469,44 +577,103 @@ func (a *HermesAuth) AccessTokenFactory(ctx context.Context) (string, error) {
 		if err := a.refreshHermesTokenLocked(ctx); err != nil {
 			return "", err
 		}
+	} else if a.unsaved && time.Since(a.saveTried) > time.Minute {
+		unlock := lockSession(a.credsPath())
+		a.saveRefreshed()
+		unlock()
 	}
 	return a.AccessToken, nil
 }
 
-// storeCredentials saves the access/refresh tokens to memory and disk.
-func (a *HermesAuth) storeCredentials(instanceID string, tokens *AccessAndRefreshToken) {
-	a.setCredentials(instanceID, tokens)
+// credentials is the saved session.
+type credentials struct {
+	AccessToken  string  `json:"access_token"`
+	RefreshToken string  `json:"refresh_token"`
+	InstanceID   string  `json:"instance_id"`
+	ExpiresAt    float64 `json:"expires_at"`
+}
 
-	credsPath := a.credsPath()
-	if credsPath == "" {
-		return
+func readCredentials(path string) (credentials, error) {
+	var c credentials
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return c, err
 	}
-
-	if err := os.MkdirAll(filepath.Dir(credsPath), 0o700); err != nil {
-		a.logger.Error("Failed to create session directory", "error", err)
-		return
+	if err := json.Unmarshal(data, &c); err != nil {
+		return c, fmt.Errorf("parsing credentials: %w", err)
 	}
+	return c, nil
+}
 
-	data, _ := json.MarshalIndent(map[string]interface{}{
-		"access_token":  a.AccessToken,
-		"refresh_token": a.RefreshToken,
-		"instance_id":   a.InstanceID,
-		"expires_at":    a.ExpiresAt,
-	}, "", "  ")
+// sessionLocks has a lock per credentials file: the relay, the one it
+// replaces and the admin page each have their own HermesAuth.
+var sessionLocks sync.Map
 
-	if err := os.WriteFile(credsPath, data, 0o600); err != nil {
-		a.logger.Error("Failed to save credentials", "error", err)
-	} else {
-		a.logger.Debug("Saved credentials", "path", credsPath)
+func lockSession(path string) (unlock func()) {
+	if path == "" {
+		return func() {}
 	}
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	l, _ := sessionLocks.LoadOrStore(path, new(sync.Mutex))
+	mu := l.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (a *HermesAuth) useCredentials(c credentials) {
+	a.AccessToken, a.RefreshToken, a.InstanceID, a.ExpiresAt = c.AccessToken, c.RefreshToken, c.InstanceID, c.ExpiresAt
+}
+
+// saveCredentials writes the tokens to disk, so that a crash leaves either the
+// old file or the new one.
+func (a *HermesAuth) saveCredentials() error {
+	path := a.credsPath()
+	if path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(credentials{a.AccessToken, a.RefreshToken, a.InstanceID, a.ExpiresAt}, "", "  ")
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".hermes_credentials-*") // only for the owner
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name()) // gone already when all went well
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), path)
+	}
+	if err != nil {
+		return err
+	}
+	a.unsaved = false
+	a.logger.Debug("Saved credentials", "path", path)
+	return nil
 }
 
 // setCredentials keeps the access/refresh tokens in memory only.
 func (a *HermesAuth) setCredentials(instanceID string, tokens *AccessAndRefreshToken) {
+	now := time.Now()
 	a.AccessToken = tokens.AccessToken
 	a.RefreshToken = tokens.RefreshToken
 	a.InstanceID = instanceID
-	a.ExpiresAt = float64(time.Now().Unix()) + float64(tokens.ExpiresIn)
+	a.refreshedAt = now
+	a.ExpiresAt = float64(now.Unix()) + float64(tokens.ExpiresIn)
+	if tokens.ExpiresIn <= 0 { // else every request would refresh
+		a.ExpiresAt = float64(now.Add(10 * time.Minute).Unix())
+	}
 }
 
 func (a *HermesAuth) credsPath() string {
@@ -538,8 +705,11 @@ func (a *HermesAuth) doRequest(ctx context.Context, method, url string, headers 
 	}
 
 	// Read body for logging, then replace it so callers can still read it.
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("%s %s: reading the response: %w", method, url, err)
+	}
 	a.logResponse(resp)
 	a.logger.Log(context.TODO(), LevelTrace, "  Response body", "length", len(respBody), "json", truncate(string(respBody), 2000))
 	resp.Body = io.NopCloser(bytes.NewReader(respBody))

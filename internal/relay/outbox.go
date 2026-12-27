@@ -55,9 +55,17 @@ const (
 	OnlyMedia    Part = "media" // the text is posted
 )
 
-// maxTimeouts is how often posting an attachment may time out on a WhatsApp
-// that does answer: it may well be posted each time.
-const maxTimeouts = 5
+// maxTimeouts is how often posting to a WhatsApp that does answer may time out:
+// the message may well be posted each time. After that an attachment is given
+// up, and a text, which matters more, is tried only every slowRetry.
+const (
+	maxTimeouts = 5
+	slowRetry   = 2 * time.Hour
+)
+
+// keepOrderFor is for how many failures of a message the later ones wait. If
+// it still fails then, the cause may be that message, so they may pass it.
+const keepOrderFor = 6
 
 // sameWay reports whether two jobs go to the same place, where they should
 // arrive in order. An attachment whose text is posted has lost its place.
@@ -166,6 +174,7 @@ func (o *Outbox) Due(to string) []Job {
 		if j.To == to && time.Now().Before(j.Next) && slices.ContainsFunc(due, func(d Job) bool {
 			return j.Created.Before(d.Created) && j.sameWay(d.To, d.Chat, d.Garmin) && d.Part != OnlyMedia
 		}) {
+			j.Next = time.Now()
 			due = append(due, *j)
 		}
 	}
@@ -178,9 +187,29 @@ func (o *Outbox) Again(j Job, err error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	j.Attempts++
-	j.Next, j.LastError = time.Now().Add(outboxDelay(j.Attempts)), err.Error()
+	delay := outboxDelay(j.Attempts)
+	if j.To == ToWhatsApp && j.Timeouts >= maxTimeouts {
+		delay = slowRetry
+	}
+	j.Next, j.LastError = time.Now().Add(delay), err.Error()
 	o.jobs[j.ID] = &j
 	o.saveLocked(&j)
+	if j.Part == OnlyMedia || j.Attempts >= keepOrderFor {
+		return
+	}
+	for _, x := range o.jobs { // the later ones wait for it
+		if x.ID != j.ID && x.Created.After(j.Created) && x.Next.Before(j.Next) && x.sameWay(j.To, j.Chat, j.Garmin) {
+			x.Next = j.Next
+		}
+	}
+}
+
+// isDue reports whether a job still waits and may be tried now.
+func (o *Outbox) isDue(id string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	j, ok := o.jobs[id]
+	return ok && !time.Now().Before(j.Next)
 }
 
 // Keep saves a job whose try was cut short, without counting that.
@@ -260,7 +289,9 @@ func (r *Relay) outboxWorker(ctx context.Context, to string) {
 			if ctx.Err() != nil {
 				return
 			}
-			r.runJob(ctx, j)
+			if r.outbox.isDue(j.ID) { // not put off by an older one that failed just now
+				r.runJob(ctx, j)
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -298,7 +329,7 @@ func (r *Relay) runJob(ctx context.Context, j Job) {
 		j.Timeouts++
 	}
 	limit := time.Duration(r.cfg.Forwarding.RetryHours) * time.Hour
-	if time.Since(j.Created) < limit && (j.Part != OnlyMedia || j.Timeouts < maxTimeouts) {
+	if time.Since(j.Created) < limit && (j.Timeouts < maxTimeouts || j.Part != OnlyMedia && !errors.Is(again, errConversion)) {
 		log.Warn("Delivery failed; it stays queued", "error", again)
 		r.history.SetStatus(j.HistoryID, HistoryWaiting, again)
 		if j.To == ToGarmin && !j.Told {

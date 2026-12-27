@@ -44,6 +44,7 @@ type HermesSignalR struct {
 	onReaction func(MessageModel)
 	onOpen     func()
 	onClose    func()
+	onRenew    func()
 	onError    func(error)
 	onRaw      func(method string, raw json.RawMessage)
 
@@ -55,6 +56,11 @@ type HermesSignalR struct {
 	stopped bool
 	open    bool // onOpen was called, and onClose not since
 	cancel  context.CancelFunc
+	// drop ends the current WebSocket, after which the library connects
+	// again. The token it was opened with expires at expires.
+	drop    context.CancelFunc
+	renewAt time.Time
+	expires time.Time
 }
 
 // ErrConnectionLost is returned by Start when the SignalR library gave up
@@ -98,7 +104,11 @@ func (sr *HermesSignalR) OnNonconversationalMessage(handler func(string)) {
 func (sr *HermesSignalR) OnReaction(handler func(MessageModel)) { sr.onReaction = handler }
 func (sr *HermesSignalR) OnOpen(handler func())                 { sr.onOpen = handler }
 func (sr *HermesSignalR) OnClose(handler func())                { sr.onClose = handler }
-func (sr *HermesSignalR) OnError(handler func(error))           { sr.onError = handler }
+
+// OnRenew is called when the connection was replaced because its token was
+// about to expire. OnClose and OnOpen are not called for that.
+func (sr *HermesSignalR) OnRenew(handler func())      { sr.onRenew = handler }
+func (sr *HermesSignalR) OnError(handler func(error)) { sr.onError = handler }
 
 // OnRaw is called with every server-to-client invocation before it is parsed.
 // It is meant for diagnostics, e.g. checking payloads for unknown fields.
@@ -107,7 +117,9 @@ func (sr *HermesSignalR) OnRaw(handler func(method string, raw json.RawMessage))
 // Start builds and starts the SignalR connection. It blocks until ctx is
 // cancelled (nil) or the connection is permanently lost (ErrConnectionLost).
 // Meanwhile the SignalR library reconnects on its own; every loss and every
-// new connection is reported to OnClose and OnOpen.
+// new connection is reported to OnClose and OnOpen. Before the token that the
+// connection was opened with expires, it is replaced: the server may end it
+// then, or keep it open and send nothing more.
 func (sr *HermesSignalR) Start(ctx context.Context) error {
 	sr.mu.Lock()
 	sr.stopped = false
@@ -154,6 +166,13 @@ func (sr *HermesSignalR) Start(ctx context.Context) error {
 
 	// The state is polled: the library's ObserveStateChanged holds the
 	// client's lock while it waits for the observer.
+	var renewing time.Time // until when a missing connection is only being renewed
+	up := time.Now()       // when the connection was last seen up
+	lost := func() {
+		if time.Now().After(renewing) {
+			sr.setOpen(false)
+		}
+	}
 	tick := time.NewTicker(stateCheckInterval)
 	defer tick.Stop()
 	for {
@@ -166,24 +185,82 @@ func (sr *HermesSignalR) Start(ctx context.Context) error {
 		// long as it is connecting.
 		n := sr.attempts.Load()
 		if n != attempt {
-			sr.setOpen(false)
+			lost()
 		}
 		state := client.State()
 		if state != signalr.ClientConnected {
-			sr.setOpen(false)
+			lost()
 		}
 		switch state {
 		case signalr.ClientConnected:
+			up = time.Now()
+			if n != attempt && !renewing.IsZero() {
+				renewing = time.Time{}
+				if sr.isOpen() && sr.onRenew != nil {
+					sr.onRenew()
+				}
+			}
 			attempt = n
 			sr.setOpen(true)
+			if sr.renew(ctx) {
+				renewing = time.Now().Add(connectTimeout)
+			}
 		case signalr.ClientClosed:
 			if ctx.Err() != nil {
 				return nil
 			}
 			cancel()
+			sr.setOpen(false) // also during a renewal
 			return fmt.Errorf("%w: %v", ErrConnectionLost, client.Err())
+		default:
+			if time.Since(up) > giveUpAfter && ctx.Err() == nil {
+				cancel()
+				sr.setOpen(false)
+				return fmt.Errorf("%w: not connected for %s", ErrConnectionLost, giveUpAfter)
+			}
 		}
 	}
+}
+
+// giveUpAfter is how long the library may try to reconnect before Start gives
+// up on it. Once a handshake fails, the library goes on with that same dead
+// connection for 15 minutes; a new client does better. A variable for tests.
+var giveUpAfter = 2 * time.Minute
+
+// minRenewInterval keeps a token that is short-lived, or a clock that is
+// wrong, from renewing the connection all the time. A variable for tests.
+var minRenewInterval = 5 * time.Minute
+
+// renew ends the current connection when its token is about to expire, and
+// reports whether it did. As long as the token is valid and no new one can be
+// had, the connection stays.
+func (sr *HermesSignalR) renew(ctx context.Context) bool {
+	sr.mu.Lock()
+	drop, renewAt, expires := sr.drop, sr.renewAt, sr.expires
+	sr.mu.Unlock()
+	if drop == nil || time.Now().Before(renewAt) {
+		return false
+	}
+	c, cancel := context.WithTimeout(ctx, connectTimeout)
+	defer cancel()
+	if _, err := sr.auth.AccessTokenFactory(c); err != nil && time.Now().Before(expires) {
+		sr.logger.Warn("Could not get a new Garmin token to renew the connection; trying again", "error", err)
+		sr.mu.Lock()
+		sr.renewAt = time.Now().Add(15 * time.Second)
+		sr.mu.Unlock()
+		return false
+	}
+	sr.mu.Lock()
+	sr.drop = nil // once
+	sr.mu.Unlock()
+	drop()
+	return true
+}
+
+func (sr *HermesSignalR) isOpen() bool {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	return sr.open
 }
 
 // setOpen records whether the connection is up and calls the handler when
@@ -220,6 +297,7 @@ func (sr *HermesSignalR) connect(ctx context.Context, hubURL string) (signalr.Co
 	if err != nil {
 		return nil, fmt.Errorf("getting access token: %w", err)
 	}
+	expires := sr.auth.TokenExpires()
 	sr.logger.Log(context.TODO(), LevelTrace, "SignalR connector: token obtained", "length", len(token))
 
 	headers := http.Header{}
@@ -248,6 +326,9 @@ func (sr *HermesSignalR) connect(ctx context.Context, hubURL string) (signalr.Co
 	sr.logger.Log(context.TODO(), LevelTrace, "SignalR connector: negotiate response",
 		"status", resp.StatusCode, "body", truncate(string(body), 2000))
 
+	if resp.StatusCode == http.StatusUnauthorized {
+		sr.auth.rejectToken(token) // the next attempt gets a new one
+	}
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("negotiate failed: %s %s", resp.Status, truncate(string(body), 500))
 	}
@@ -306,6 +387,17 @@ func (sr *HermesSignalR) connect(ctx context.Context, hubURL string) (signalr.Co
 	if err != nil {
 		wsCancel()
 		return nil, fmt.Errorf("WebSocket dial: %w", err)
+	}
+	renewAt := expires.Add(-tokenExpiryBuffer * time.Second)
+	if first := time.Now().Add(minRenewInterval); renewAt.Before(first) {
+		renewAt = first
+	}
+	sr.mu.Lock()
+	previous := sr.drop
+	sr.drop, sr.renewAt, sr.expires = wsCancel, renewAt, expires
+	sr.mu.Unlock()
+	if previous != nil {
+		previous()
 	}
 	sr.logger.Log(context.TODO(), LevelTrace, "SignalR connector: connected", "connectionId", conn.ConnectionID())
 	return conn, nil

@@ -1036,7 +1036,8 @@ func (a *Admin) requestCode(w http.ResponseWriter, r *http.Request, phone, dir, 
 		return nil
 	}
 	auth := a.newAuth(dir)
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	// While an earlier code is still valid RequestOTP waits 30 s and tries again.
+	ctx, cancel := context.WithTimeout(r.Context(), 80*time.Second)
 	defer cancel()
 	req, err := auth.RequestOTP(ctx, phone, deviceName)
 	if err != nil {
@@ -1063,7 +1064,8 @@ func (a *Admin) confirmCode(w http.ResponseWriter, r *http.Request, slot **pendi
 		writeErr(w, http.StatusConflict, "no SMS code pending; request a new one")
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	// The code works once: closing the page now must not lose the login.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
 	defer cancel()
 	if err := p.auth.ConfirmOTP(ctx, p.req, strings.TrimSpace(body.Code)); err != nil {
 		writeErr(w, http.StatusBadRequest, "confirming the code: %v", err)

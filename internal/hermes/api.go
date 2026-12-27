@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -401,6 +402,13 @@ func (api *HermesAPI) GetMediaDownloadURL(ctx context.Context, msgUUID, mediaID,
 	return &result, nil
 }
 
+// withoutQuery drops the query of a presigned URL: it is a key to the file, and
+// errors end up in logs and on the admin page.
+func withoutQuery(u string) string {
+	u, _, _ = strings.Cut(u, "?")
+	return u
+}
+
 // DownloadMedia downloads a media attachment — fetches presigned URL then downloads.
 func (api *HermesAPI) DownloadMedia(ctx context.Context, msgUUID, mediaID, messageID, conversationID uuid.UUID, mediaType MediaType) ([]byte, error) {
 	urlResp, err := api.GetMediaDownloadURL(ctx, msgUUID, mediaID, messageID, conversationID, mediaType)
@@ -415,11 +423,18 @@ func (api *HermesAPI) DownloadMedia(ctx context.Context, msgUUID, mediaID, messa
 	api.logRequest("GET", urlResp.URL[:min(80, len(urlResp.URL))], req.Header, nil)
 	resp, err := api.httpClient.Do(req)
 	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			ue.URL = withoutQuery(ue.URL)
+		}
 		return nil, fmt.Errorf("downloading media: %w", err)
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("downloading media: %w", err)
+	}
 	api.logger.Log(context.TODO(), LevelTrace, "<<< Response", "status", resp.StatusCode, "bytes", len(respBody))
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -427,7 +442,7 @@ func (api *HermesAPI) DownloadMedia(ctx context.Context, msgUUID, mediaID, messa
 			StatusCode: resp.StatusCode,
 			Status:     resp.Status,
 			Body:       string(respBody),
-			URL:        urlResp.URL,
+			URL:        withoutQuery(urlResp.URL),
 			Method:     "GET",
 		}
 	}
@@ -621,45 +636,62 @@ func (api *HermesAPI) doGet(ctx context.Context, path string, query url.Values, 
 		u += "?" + query.Encode()
 	}
 
-	h, err := api.headers(ctx, apiVersion)
-	if err != nil {
-		return err
-	}
+	return api.request(ctx, "GET", u, path, nil, apiVersion, result)
+}
 
-	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
-	if err != nil {
-		return fmt.Errorf("creating GET request: %w", err)
-	}
-	for k, v := range h {
-		req.Header[k] = v
-	}
-
-	api.logRequest("GET", u, req.Header, nil)
-	resp, err := api.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("GET %s: %w", u, err)
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-	api.logResponse(resp, body)
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &APIError{
-			StatusCode: resp.StatusCode,
-			Status:     resp.Status,
-			Body:       truncate(string(body), 2000),
-			URL:        u,
-			Method:     "GET",
+// request sends an authorized request and decodes the answer into result. When
+// Garmin refuses the token, it tries once more with a new one.
+func (api *HermesAPI) request(ctx context.Context, method, u, path string, reqData []byte, apiVersion string, result any) error {
+	for try := 0; ; try++ {
+		h, err := api.headers(ctx, apiVersion)
+		if err != nil {
+			return err
 		}
-	}
-
-	if result != nil {
-		if err := json.Unmarshal(body, result); err != nil {
-			return fmt.Errorf("decoding GET %s response: %w", path, err)
+		var bodyReader io.Reader
+		if reqData != nil {
+			bodyReader = bytes.NewReader(reqData)
+			h.Set("Content-Type", "application/json")
 		}
+		req, err := http.NewRequestWithContext(ctx, method, u, bodyReader)
+		if err != nil {
+			return fmt.Errorf("creating %s request: %w", method, err)
+		}
+		for k, v := range h {
+			req.Header[k] = v
+		}
+
+		api.logRequest(method, u, req.Header, reqData)
+		resp, err := api.httpClient.Do(req)
+		if err != nil {
+			return fmt.Errorf("%s %s: %w", method, u, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			return fmt.Errorf("%s %s: reading the response: %w", method, u, err)
+		}
+		api.logResponse(resp, body)
+
+		if resp.StatusCode == http.StatusUnauthorized && try == 0 &&
+			api.auth.rejectToken(strings.TrimPrefix(h.Get("Authorization"), "Bearer ")) {
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return &APIError{
+				StatusCode: resp.StatusCode,
+				Status:     resp.Status,
+				Body:       truncate(string(body), 2000),
+				URL:        u,
+				Method:     method,
+			}
+		}
+		if result != nil && (len(body) > 0 || method == http.MethodGet) {
+			if err := json.Unmarshal(body, result); err != nil {
+				return fmt.Errorf("decoding %s %s response: %w", method, path, err)
+			}
+		}
+		return nil
 	}
-	return nil
 }
 
 func (api *HermesAPI) doPost(ctx context.Context, path string, reqBody any, apiVersion string, result any) error {
@@ -675,59 +707,14 @@ func (api *HermesAPI) doPut(ctx context.Context, path string, reqBody any, apiVe
 }
 
 func (api *HermesAPI) doMutate(ctx context.Context, method, path string, reqBody any, apiVersion string, result any) error {
-	u := api.baseURL + "/" + path
-
-	h, err := api.headers(ctx, apiVersion)
-	if err != nil {
-		return err
-	}
-
 	var reqData []byte
-	var bodyReader io.Reader
 	if reqBody != nil {
-		var err2 error
-		reqData, err2 = json.Marshal(reqBody)
-		if err2 != nil {
-			return fmt.Errorf("marshaling request body: %w", err2)
-		}
-		bodyReader = bytes.NewReader(reqData)
-		h.Set("Content-Type", "application/json")
-	}
-
-	req, err := http.NewRequestWithContext(ctx, method, u, bodyReader)
-	if err != nil {
-		return fmt.Errorf("creating %s request: %w", method, err)
-	}
-	for k, v := range h {
-		req.Header[k] = v
-	}
-
-	api.logRequest(method, u, req.Header, reqData)
-	resp, err := api.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("%s %s: %w", method, u, err)
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-	api.logResponse(resp, body)
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &APIError{
-			StatusCode: resp.StatusCode,
-			Status:     resp.Status,
-			Body:       truncate(string(body), 2000),
-			URL:        u,
-			Method:     method,
+		var err error
+		if reqData, err = json.Marshal(reqBody); err != nil {
+			return fmt.Errorf("marshaling request body: %w", err)
 		}
 	}
-
-	if result != nil && len(body) > 0 {
-		if err := json.Unmarshal(body, result); err != nil {
-			return fmt.Errorf("decoding %s %s response: %w", method, path, err)
-		}
-	}
-	return nil
+	return api.request(ctx, method, api.baseURL+"/"+path, path, reqData, apiVersion, result)
 }
 
 func (api *HermesAPI) logRequest(method, url string, headers http.Header, body []byte) {
