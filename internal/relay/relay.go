@@ -459,6 +459,10 @@ func (r *Relay) Run(ctx context.Context) error {
 		r.outbox.Kick(ToGarmin)
 		r.lookForMissed()
 	})
+	r.sr.OnRenew(func() {
+		r.log.Info("SignalR connection renewed before its token expired", r.garminSessionAttrs()...)
+		r.lookForMissed() // for what came in between
+	})
 	r.sr.OnClose(func() {
 		r.health.setConnected(false)
 		// Restart, config reload and stop cancel ctx before the close.

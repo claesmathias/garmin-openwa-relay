@@ -31,6 +31,10 @@ All notable changes to this project. Versions follow [semantic versioning](https
 
 ### Fixed
 
+- The relay no longer stops receiving Garmin messages after the Garmin token expires (about an
+  hour). The connection is replaced with a new token just before that, and when Garmin ends it
+  for good the relay connects again. Before, the admin page kept showing *connected* until the
+  relay was restarted.
 - Lost Garmin connections are noticed: only the first connection was reported, so an outage
   did not show on the admin page or `/healthz` and sent no alert. When reconnecting failed for
   15 minutes the relay stayed up without relaying anything; now it keeps trying.

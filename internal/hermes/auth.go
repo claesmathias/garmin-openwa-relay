@@ -403,6 +403,13 @@ func (a *HermesAuth) TokenExpired() bool {
 	return float64(time.Now().Unix()) >= a.ExpiresAt-tokenExpiryBuffer
 }
 
+// TokenExpires returns when the current access token expires.
+func (a *HermesAuth) TokenExpires() time.Time {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return time.Unix(int64(a.ExpiresAt), 0)
+}
+
 // RefreshHermesToken refreshes the Hermes access token.
 func (a *HermesAuth) RefreshHermesToken(ctx context.Context) error {
 	a.mu.Lock()
