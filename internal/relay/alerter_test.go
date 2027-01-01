@@ -116,6 +116,25 @@ func TestFailedAlertIsNotCountedAsSent(t *testing.T) {
 	assert.Len(t, got, 2)
 }
 
+// Following such a redirect as a GET answers 200 without an alert.
+func TestRedirectedAlertIsNotTakenForSent(t *testing.T) {
+	for _, code := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusPermanentRedirect} {
+		srv, got := recorder(t, 200)
+		front := httptest.NewServer(http.RedirectHandler(srv.URL+"/secret", code))
+		a := NewAlerter(AlertsConfig{Ntfy: NtfyConfig{URL: front.URL + "/secret"}}, nil, nil, discardLog())
+		err := a.deliver(a.channels, "test", "x")["ntfy"]
+		front.Close()
+		if code == http.StatusPermanentRedirect { // keeps the POST
+			require.NoError(t, err)
+			assert.Contains(t, (<-got).body, "x")
+			continue
+		}
+		require.ErrorContains(t, err, "redirects")
+		assert.NotContains(t, err.Error(), "secret")
+		assert.Empty(t, got)
+	}
+}
+
 func TestAlertErrorsHideTheAddress(t *testing.T) {
 	a := NewAlerter(AlertsConfig{Webhook: AlertWebhookConfig{URL: "http://127.0.0.1:1/secret-path"}}, nil, nil, discardLog())
 	err := a.deliver(a.channels, "test", "x")["webhook"]

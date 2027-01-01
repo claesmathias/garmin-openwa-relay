@@ -58,7 +58,7 @@ func NewAlerter(cfg AlertsConfig, wa *OpenWA, state *State, log *slog.Logger) *A
 	if a.cooldown <= 0 {
 		a.cooldown = 30 * time.Minute
 	}
-	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: keepCredentialsOnHost}
+	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: followAsPost}
 	if cfg.WhatsApp != "" {
 		a.channels = append(a.channels, waAlerts{wa, cfg.WhatsApp})
 	}
@@ -208,6 +208,15 @@ func (c webhookAlerts) send(ctx context.Context, t AlertType, text string) error
 		h.Set(x.Name, x.Value)
 	}
 	return postAlert(ctx, c.client, c.cfg.URL, h, body)
+}
+
+// followAsPost refuses redirects that turn the POST into a GET (http to https,
+// or to a login page): that answers 200 and the alert is gone.
+func followAsPost(req *http.Request, via []*http.Request) error {
+	if req.Method != http.MethodPost {
+		return fmt.Errorf("the server redirects to %s://%s instead of taking the alert: use the final address, and let it in without the proxy's login page", req.URL.Scheme, req.URL.Host)
+	}
+	return keepCredentialsOnHost(req, via)
 }
 
 func postAlert(ctx context.Context, client *http.Client, to string, h http.Header, body []byte) error {

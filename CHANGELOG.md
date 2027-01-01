@@ -4,6 +4,11 @@ All notable changes to this project. Versions follow [semantic versioning](https
 
 ## [Unreleased]
 
+### Fixed
+
+- An alert by ntfy or webhook to an address that redirects (http to https, or to the login page
+  of a proxy) was counted as sent but never arrived. It is now reported as failed.
+
 ## [0.7.0] - 2026-12-27
 
 ### Added

@@ -186,6 +186,15 @@ alerts:
              password: "...", to: ["me@example.com"] }
 ```
 
+**Your own ntfy server:** use its address in `url`, e.g. `https://ntfy.example.com/relay`, and
+for a protected topic the access token of a user who may write to it. On the ntfy server:
+
+```bash
+ntfy user add relay                   # asks for a password
+ntfy access relay relay write-only    # user, topic
+ntfy token add relay                  # prints the token (tk_...)
+```
+
 *Send test alert* on the *Config* tab tries every channel of the saved config. A topic or
 webhook address is not treated as a secret: it is shown on the page and is in backups
 without a passphrase. A relay that is not running at all can't alert; watch `/healthz` or the
